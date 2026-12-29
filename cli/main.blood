@@ -1,0 +1,473 @@
+/// `blood-trace`: standalone CLI for inspecting, watching, diffing, and exporting
+/// Blood trace captures (`.btr` snapshots and live `.btrm` mapped captures).
+///
+///     blood build --release blood_tracing_cli.main -o target/blood-trace
+///     target/blood-trace inspect capture.btr
+///     target/blood-trace watch live.btrm --json
+///     target/blood-trace diff baseline.btr candidate.btr
+///     target/blood-trace export capture.btr --perfetto trace.json
+///
+/// Exit codes: `0` success (`--help` included), `1` runtime error (missing or
+/// corrupt capture, failed export write), `2` usage error, and `2` from `diff`
+/// when the compare report says the candidate regressed.
+namespace blood_tracing_cli;
+
+priv const USAGE: str = """
+blood-trace: inspect, watch, diff, and export Blood trace captures (.btr / .btrm)
+
+Usage:
+  blood-trace inspect PATH [--json] [--fn SUBSTR] [--limit N] [--perfetto OUT] [--ndjson OUT] [--folded OUT]
+  blood-trace watch PATH [--json] [--fn SUBSTR] [--limit N] [--perfetto OUT] [--ndjson OUT] [--folded OUT]
+  blood-trace diff BASE CANDIDATE [--json] [--fn SUBSTR] [--limit N]
+  blood-trace export PATH [--fn SUBSTR] [--perfetto OUT] [--ndjson OUT] [--folded OUT]
+  blood-trace --help
+
+Options:
+  --json           emit JSON instead of the TTY report (inspect, watch, diff)
+  --fn SUBSTR      only report sites and records whose name contains SUBSTR
+  --limit N        maximum rows in the report (default 15; 0 also means 15)
+  --perfetto OUT   write a Perfetto JSON trace to OUT
+  --ndjson OUT     write NDJSON records to OUT
+  --folded OUT     write folded stacks to OUT
+  --               stop option parsing; the rest are paths even if they start with '-'
+
+watch follows a live .btrm capture, streaming delta updates to stderr, until
+its writer exits or crashes; a static .btr returns immediately.
+export requires at least one of --perfetto, --ndjson, or --folded.
+
+Exit codes: 0 success, 1 runtime error, 2 usage error or diff regression.
+"""
+
+/// One parsed `blood-trace` invocation.
+@derive(Eq, Show)
+pub enum CliCmd {
+    Help,
+    Inspect { path: str, json: bool, filter: str, limit: u64, perfetto: Option<str>, ndjson: Option<str>, folded: Option<str> },
+    Watch { path: str, json: bool, filter: str, limit: u64, perfetto: Option<str>, ndjson: Option<str>, folded: Option<str> },
+    Diff { base: str, cand: str, json: bool, filter: str, limit: u64 },
+    Export { path: str, filter: str, perfetto: Option<str>, ndjson: Option<str>, folded: Option<str> },
+}
+
+/// The four runnable subcommands.
+@derive(Eq, Copy)
+priv enum Sub {
+    Inspect,
+    Watch,
+    Diff,
+    Export,
+}
+
+/// Display name of a subcommand, for error messages.
+priv fn sub_name(sub: Sub) -> str {
+    match sub {
+        .Inspect => "inspect",
+        .Watch => "watch",
+        .Diff => "diff",
+        .Export => "export",
+    }
+}
+
+/// Whether `sub` accepts the named flag; export outputs are inspect/watch/export only,
+/// `--json` and `--limit` are not valid for `export`.
+priv fn flag_allowed(sub: Sub, flag: str) -> bool {
+    match sub {
+        .Inspect => true,
+        .Watch => true,
+        .Diff => flag == "--json" || flag == "--fn" || flag == "--limit",
+        .Export => flag == "--fn" || flag == "--perfetto" || flag == "--ndjson" || flag == "--folded",
+    }
+}
+
+/// The owned value of a `--flag=value` word, or `None` when `word` lacks the `prefix`.
+priv fn eq_value(word: str, prefix: str) -> Option<str> {
+    if word.starts_with(prefix) {
+        .Some(word[prefix.len()..word.len()].clone())
+    } else {
+        .None
+    }
+}
+
+/// The value following a separate `--flag` word at `argv[i]`, consumed by the caller.
+/// A following `--flag`-looking word counts as missing, so `--fn --json` is an error.
+priv fn next_value(argv: Vec<str>, i: u64, flag: str) -> Result<str, str> {
+    if i >= argv.len() { return .Err("blood-trace: error: missing value for $flag") }
+    let v = argv[i].clone()
+    if v.starts_with("--") {
+        .Err("blood-trace: error: missing value for $flag")
+    } else {
+        .Ok(v)
+    }
+}
+
+/// Parses a `--limit` value; `0` normalizes to the default of 15 rows.
+priv fn parse_limit_value(raw: str) -> Result<u64, str> {
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(n) = parsed else {
+        return .Err("blood-trace: error: invalid --limit value '$raw' (expected a non-negative integer)")
+    }
+    if n == 0u64 { .Ok(15u64) } else { .Ok(n) }
+}
+
+/// Parses `argv` (arguments after the program name, as from `std.os.args()`) into a
+/// [[CliCmd]]. Pure: no I/O, so every subcommand and flag combination is unit-testable.
+/// All failures are usage errors whose message already carries the `blood-trace: error:` prefix.
+pub fn parse_args(argv: Vec<str>) -> Result<CliCmd, str> {
+    if argv.is_empty() {
+        return .Err("blood-trace: error: missing subcommand (expected inspect, watch, diff, or export; try --help)")
+    }
+    let first: str = argv[0u64].clone()
+    if first == "--help" || first == "-h" || first == "help" {
+        if argv.len() > 1u64 { return .Err("blood-trace: error: --help takes no arguments") }
+        return .Ok(.Help)
+    }
+    let sub: Sub = if first == "inspect" {
+        .Inspect
+    } else if first == "watch" {
+        .Watch
+    } else if first == "diff" {
+        .Diff
+    } else if first == "export" {
+        .Export
+    } else {
+        return .Err("blood-trace: error: unknown subcommand '$first' (expected inspect, watch, diff, or export)")
+    }
+    let name = sub_name(sub)
+    let path: Option<str> = .None
+    let cand: Option<str> = .None
+    let json = false
+    let filter: str = ""
+    let filter_seen = false
+    let limit: u64 = 15u64
+    let limit_seen = false
+    let perfetto: Option<str> = .None
+    let ndjson: Option<str> = .None
+    let folded: Option<str> = .None
+    let positional_only = false
+    let i: u64 = 1u64
+    while i < argv.len() {
+        let word: str = argv[i].clone()
+        i += 1u64
+        if !positional_only && word == "--" {
+            positional_only = true
+        } else if !positional_only && word == "--json" {
+            if !flag_allowed(sub, "--json") { return .Err("blood-trace: error: unknown flag '--json' for $name") }
+            if json { return .Err("blood-trace: error: duplicate --json") }
+            json = true
+        } else if !positional_only && eq_value(word, "--fn=") is .Some(v) {
+            if filter_seen { return .Err("blood-trace: error: duplicate --fn") }
+            filter_seen = true
+            filter = v
+        } else if !positional_only && word == "--fn" {
+            if filter_seen { return .Err("blood-trace: error: duplicate --fn") }
+            filter_seen = true
+            filter = match next_value(argv, i, "--fn") { .Ok(v) => v, .Err(e) => return .Err(e) }
+            i += 1u64
+        } else if !positional_only && eq_value(word, "--limit=") is .Some(raw) {
+            if !flag_allowed(sub, "--limit") { return .Err("blood-trace: error: unknown flag '--limit' for $name") }
+            if limit_seen { return .Err("blood-trace: error: duplicate --limit") }
+            limit_seen = true
+            limit = match parse_limit_value(raw) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        } else if !positional_only && word == "--limit" {
+            if !flag_allowed(sub, "--limit") { return .Err("blood-trace: error: unknown flag '--limit' for $name") }
+            if limit_seen { return .Err("blood-trace: error: duplicate --limit") }
+            limit_seen = true
+            let raw = match next_value(argv, i, "--limit") { .Ok(v) => v, .Err(e) => return .Err(e) }
+            i += 1u64
+            limit = match parse_limit_value(raw) { .Ok(n) => n, .Err(e) => return .Err(e) }
+        } else if !positional_only && eq_value(word, "--perfetto=") is .Some(v) {
+            if !flag_allowed(sub, "--perfetto") { return .Err("blood-trace: error: unknown flag '--perfetto' for $name") }
+            if perfetto is .Some(_) { return .Err("blood-trace: error: duplicate --perfetto") }
+            perfetto = .Some(v)
+        } else if !positional_only && word == "--perfetto" {
+            if !flag_allowed(sub, "--perfetto") { return .Err("blood-trace: error: unknown flag '--perfetto' for $name") }
+            if perfetto is .Some(_) { return .Err("blood-trace: error: duplicate --perfetto") }
+            perfetto = .Some(match next_value(argv, i, "--perfetto") { .Ok(v) => v, .Err(e) => return .Err(e) })
+            i += 1u64
+        } else if !positional_only && eq_value(word, "--ndjson=") is .Some(v) {
+            if !flag_allowed(sub, "--ndjson") { return .Err("blood-trace: error: unknown flag '--ndjson' for $name") }
+            if ndjson is .Some(_) { return .Err("blood-trace: error: duplicate --ndjson") }
+            ndjson = .Some(v)
+        } else if !positional_only && word == "--ndjson" {
+            if !flag_allowed(sub, "--ndjson") { return .Err("blood-trace: error: unknown flag '--ndjson' for $name") }
+            if ndjson is .Some(_) { return .Err("blood-trace: error: duplicate --ndjson") }
+            ndjson = .Some(match next_value(argv, i, "--ndjson") { .Ok(v) => v, .Err(e) => return .Err(e) })
+            i += 1u64
+        } else if !positional_only && eq_value(word, "--folded=") is .Some(v) {
+            if !flag_allowed(sub, "--folded") { return .Err("blood-trace: error: unknown flag '--folded' for $name") }
+            if folded is .Some(_) { return .Err("blood-trace: error: duplicate --folded") }
+            folded = .Some(v)
+        } else if !positional_only && word == "--folded" {
+            if !flag_allowed(sub, "--folded") { return .Err("blood-trace: error: unknown flag '--folded' for $name") }
+            if folded is .Some(_) { return .Err("blood-trace: error: duplicate --folded") }
+            folded = .Some(match next_value(argv, i, "--folded") { .Ok(v) => v, .Err(e) => return .Err(e) })
+            i += 1u64
+        } else if !positional_only && word.starts_with("-") && word != "-" {
+            return .Err("blood-trace: error: unknown flag '$word' for $name")
+        } else if path is .None {
+            path = .Some(word)
+        } else if (sub is .Diff) && (cand is .None) {
+            cand = .Some(word)
+        } else {
+            return .Err("blood-trace: error: unexpected argument '$word' for $name")
+        }
+    }
+    let first_path: str = match path {
+        .Some(p) => p,
+        .None => {
+            if sub is .Diff { return .Err("blood-trace: error: missing BASE for diff") }
+            return .Err("blood-trace: error: missing PATH for $name")
+        },
+    }
+    match sub {
+        .Inspect => .Ok(.Inspect { path: first_path, json, filter, limit, perfetto, ndjson, folded }),
+        .Watch => .Ok(.Watch { path: first_path, json, filter, limit, perfetto, ndjson, folded }),
+        .Diff => {
+            let cand_path: str = match cand {
+                .Some(c) => c,
+                .None => return .Err("blood-trace: error: missing CANDIDATE for diff"),
+            }
+            .Ok(.Diff { base: first_path, cand: cand_path, json, filter, limit })
+        },
+        .Export => {
+            if perfetto is .None && ndjson is .None && folded is .None {
+                return .Err("blood-trace: error: export requires at least one of --perfetto, --ndjson, or --folded")
+            }
+            .Ok(.Export { path: first_path, filter, perfetto, ndjson, folded })
+        },
+    }
+}
+
+/// Writes `s` to stdout (adding a trailing newline when missing); `1u8` on write failure.
+priv fn out(s: str) -> u8 needs { std.sys.Stdio } {
+    let first = match (try std.sys.Stdio.write_out(s)) {
+        .Ok(_) => 0u8,
+        .Err(_) => 1u8,
+    }
+    if first != 0u8 { return first }
+    if s.ends_with("\n") { return 0u8 }
+    match (try std.sys.Stdio.write_out("\n")) {
+        .Ok(_) => 0u8,
+        .Err(_) => 1u8,
+    }
+}
+
+/// Prints one error line to stderr; the exit code is always `1u8`.
+priv fn err1(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+    1u8
+}
+
+/// Writes one export file; the error message names the path that could not be written.
+priv fn write_export(path: str, bytes: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    match (try std.sys.Fs.write(path, bytes)) {
+        .Ok(()) => .Ok(()),
+        .Err(_) => .Err("blood-trace: error: cannot write export '$path'"),
+    }
+}
+
+/// Writes every requested export (Perfetto, folded, NDJSON, in that order) for `data`.
+priv fn write_exports(data: blood_tracing.TraceFileData, filter: str, perfetto: Option<str>, ndjson: Option<str>, folded: Option<str>) -> Result<(), str> needs { std.sys.Fs } {
+    if perfetto is .Some(pp) {
+        let bytes = blood_tracing.render_trace_perfetto(data, filter)
+        match write_export(pp, std.bytes.Bytes.into_vec(move bytes)) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e),
+        }
+    }
+    if folded is .Some(fp) {
+        let bytes = blood_tracing.render_trace_folded(data, filter)
+        match write_export(fp, std.bytes.Bytes.into_vec(move bytes)) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e),
+        }
+    }
+    if ndjson is .Some(np) {
+        let bytes = blood_tracing.render_trace_ndjson(data, filter)
+        match write_export(np, std.bytes.Bytes.into_vec(move bytes)) {
+            .Ok(()) => {}
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(())
+}
+
+/// Pause between `.btrm` polls (250 ms), miss retries, and the final reread (50 ms).
+priv const WATCH_POLL_MS: i64 = 250i64
+priv const WATCH_MAX_MISSES: u64 = 20u64
+priv const WATCH_RETRY_MS: i64 = 50i64
+
+priv fn watch_sleep(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+/// Advances the watch state and streams any delta line to stderr. The write is
+/// SIGPIPE-safe and its failure (for example a closed pipe) is ignored so the
+/// final stdout summary still prints.
+priv fn watch_emit(state: blood_tracing.TraceWatchState, data: blood_tracing.TraceFileData, filter: str, json: bool) -> blood_tracing.TraceWatchState needs { std.sys.Stdio } {
+    let (next, line) = blood_tracing.trace_watch_step(state, data, filter, json)
+    if line is .Some(text) {
+        match (try std.sys.Stdio.write_err_bytes_no_sigpipe("$text\n")) {
+            .Ok(_) | .Err(_) => {}
+        }
+    }
+    next
+}
+
+/// Rereads the capture of an exited writer, retrying once after a transient failure.
+/// `None` when it stays unreadable or now belongs to another process.
+priv fn watch_final_read(path: str, pid: u64) -> Option<blood_tracing.TraceFileData> needs { std.sys.Fs, std.sys.Clock } {
+    for attempt in 0..2u64 {
+        if attempt != 0u64 { watch_sleep(WATCH_RETRY_MS) }
+        match blood_tracing.read_trace_capture(path) {
+            .Ok(data) => return if data.header.pid == pid { .Some(data) } else { .None },
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+/// Polls `path` every 250 ms, streaming changes to stderr, until its writer exits
+/// or crashes; tolerates 20 consecutive unreadable polls (5 s). A static `.btr`
+/// snapshot returns at once. The result is the final capture for the summary.
+priv fn watch_capture(path: str, filter: str, json: bool) -> Result<blood_tracing.TraceFileData, str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let state = blood_tracing.TraceWatchState {}
+    let last: Option<blood_tracing.TraceFileData> = .None
+    let misses: u64 = 0u64
+    loop {
+        match blood_tracing.read_trace_capture(path) {
+            .Ok(data) => {
+                misses = 0u64
+                if !data.header.is_btrm { return .Ok(data) }
+                if data.header.flags & blood_tracing.TRACE_HEADER_FLAG_CRASH != 0u32 {
+                    state = watch_emit(state, data, filter, json)
+                    return .Ok(data)
+                }
+                if !blood_tracing.trace_pid_alive(data.header.pid) {
+                    let latest: blood_tracing.TraceFileData = match watch_final_read(path, data.header.pid) {
+                        .Some(v) => v,
+                        .None => data,
+                    }
+                    state = watch_emit(state, latest, filter, json)
+                    return .Ok(latest)
+                }
+                state = watch_emit(state, data, filter, json)
+                last = .Some(data)
+            },
+            .Err(e) => {
+                if state.attached && !blood_tracing.trace_pid_alive(state.pid) {
+                    return match watch_final_read(path, state.pid) {
+                        .Some(latest) => {
+                            state = watch_emit(state, latest, filter, json)
+                            .Ok(latest)
+                        },
+                        .None => match move last {
+                            .Some(data) => .Ok(data),
+                            .None => .Err(e),
+                        },
+                    }
+                }
+                misses += 1u64
+                if misses > WATCH_MAX_MISSES { return .Err(e) }
+            },
+        }
+        watch_sleep(WATCH_POLL_MS)
+    }
+}
+
+/// Shared tail of `inspect` and `watch`: write exports, then the single-document summary.
+priv fn finish_inspect(data: blood_tracing.TraceFileData, json: bool, filter: str, limit: u64, perfetto: Option<str>, ndjson: Option<str>, folded: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match write_exports(data, filter, perfetto, ndjson, folded) {
+        .Ok(()) => {}
+        .Err(e) => return err1(e),
+    }
+    let text = if json {
+        blood_tracing.render_trace_json(data, filter, limit)
+    } else {
+        blood_tracing.render_trace_tty(data, filter, limit)
+    }
+    out(text)
+}
+
+/// `inspect PATH`: read one capture and print its report.
+priv fn run_inspect(path: str, json: bool, filter: str, limit: u64, perfetto: Option<str>, ndjson: Option<str>, folded: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let data = match blood_tracing.read_trace_capture(path) {
+        .Ok(v) => v,
+        .Err(e) => return err1("blood-trace: error: $e"),
+    }
+    finish_inspect(data, json, filter, limit, perfetto, ndjson, folded)
+}
+
+/// `watch PATH`: follow a live capture until its writer exits or crashes, then finish
+/// exactly like `inspect` on the final capture (exports plus stdout summary).
+priv fn run_watch(path: str, json: bool, filter: str, limit: u64, perfetto: Option<str>, ndjson: Option<str>, folded: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let data = match watch_capture(path, filter, json) {
+        .Ok(v) => v,
+        .Err(e) => return err1("blood-trace: error: $e"),
+    }
+    finish_inspect(data, json, filter, limit, perfetto, ndjson, folded)
+}
+
+/// `diff BASE CANDIDATE`: print the compare report; exit `2u8` when it regressed.
+priv fn run_diff(base: str, cand: str, json: bool, filter: str, limit: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let base_data = match blood_tracing.read_trace_capture(base) {
+        .Ok(v) => v,
+        .Err(e) => return err1("blood-trace: error: $e"),
+    }
+    let cand_data = match blood_tracing.read_trace_capture(cand) {
+        .Ok(v) => v,
+        .Err(e) => return err1("blood-trace: error: $e"),
+    }
+    let report = blood_tracing.trace_compare(base_data, cand_data, filter)
+    let text = if json {
+        blood_tracing.render_trace_compare_json(report, limit)
+    } else {
+        blood_tracing.render_trace_compare_tty(report, limit)
+    }
+    let code = out(text)
+    if code != 0u8 { return code }
+    if report.regressed { 2u8 } else { 0u8 }
+}
+
+/// `export PATH`: write the requested exports and print a compact status line.
+priv fn run_export(path: str, filter: str, perfetto: Option<str>, ndjson: Option<str>, folded: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let data = match blood_tracing.read_trace_capture(path) {
+        .Ok(v) => v,
+        .Err(e) => return err1("blood-trace: error: $e"),
+    }
+    match write_exports(data, filter, perfetto, ndjson, folded) {
+        .Ok(()) => {}
+        .Err(e) => return err1(e),
+    }
+    let s = "blood-trace: exported $path"
+    if perfetto is .Some(pp) { s.push(" perfetto=$pp") }
+    if ndjson is .Some(np) { s.push(" ndjson=$np") }
+    if folded is .Some(fp) { s.push(" folded=$fp") }
+    out(s)
+}
+
+/// Runs one CLI invocation and returns its exit code. Usage errors print the
+/// message plus the full usage text to stderr and exit `2u8`.
+pub fn run_cli(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let cmd = match parse_args(argv) {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e)
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        },
+    }
+    match cmd {
+        .Help => out(USAGE),
+        .Inspect { path, json, filter, limit, perfetto, ndjson, folded } => run_inspect(path, json, filter, limit, perfetto, ndjson, folded),
+        .Watch { path, json, filter, limit, perfetto, ndjson, folded } => run_watch(path, json, filter, limit, perfetto, ndjson, folded),
+        .Diff { base, cand, json, filter, limit } => run_diff(base, cand, json, filter, limit),
+        .Export { path, filter, perfetto, ndjson, folded } => run_export(path, filter, perfetto, ndjson, folded),
+    }
+}
+
+/// Entry point: real argv (without the program name) under the full host.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}

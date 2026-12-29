@@ -1,0 +1,13 @@
+/// `blood_tracing_cli`: standalone `blood-trace` CLI for inspecting, watching, diffing,
+/// and exporting Blood `.btr` and `.btrm` trace captures.
+Package {
+    name: "blood_tracing_cli"
+    version: "0.1.0"
+    src: "."
+    entry: "blood_tracing_cli.main"
+    caps: [.Fs, .Clock, .Process, .Env, .Stdio]
+    test_caps: [.Fs, .Clock, .Process, .Env, .Stdio]
+    deps: [
+        Dep { name: "blood_tracing", source: .Path { path: "../trace" }, caps: [.Fs, .Clock, .Process] }
+    ]
+}

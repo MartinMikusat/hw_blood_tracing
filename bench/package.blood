@@ -1,0 +1,9 @@
+/// `blood_tracing_bench`: steady-state tracing microbenchmark measuring ns/op and asserting
+/// zero hot-path heap allocations across manual spans, flows, auto hooks, and `.btrm` open+map.
+Package {
+    name: "blood_tracing_bench"
+    version: "0.1.0"
+    src: "."
+    entry: "blood_tracing_bench.main"
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+}

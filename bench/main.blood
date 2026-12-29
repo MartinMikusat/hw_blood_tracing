@@ -1,0 +1,302 @@
+/// Steady-state tracing microbenchmark: exact ns/op per hot path, with a hard
+/// zero-heap-allocation assertion on every hot-path case. Each case warms up
+/// untimed, then times a fixed iteration count with `std.perf.now_ns()` and
+/// deltas `std.perf.heap_allocs()` around the timed loop. Run from the repo root:
+///
+///     blood build --release --trace-instrument blood_tracing_bench.main -o target/tracing-bench
+///     target/tracing-bench
+namespace blood_tracing_bench;
+
+priv const N: u64 = 200_000
+priv const N_OFF: u64 = 500_000
+priv const WARMUP: u64 = 10_000
+priv const OPEN_ITERS: u64 = 10
+priv const CAT: str = "trace-bench"
+
+/// Left-pads nothing; right-pads `label` with spaces to `width` for the table.
+priv fn pad(label: str, width: u64) -> str {
+    let s = label.clone()
+    while s.len() < width { s.push(" ") }
+    s
+}
+
+/// Prints one aligned table row and asserts the hot path allocated nothing.
+priv fn report(label: str, iters: u64, elapsed_ns: u64, allocs: u64) needs { std.sys.Stdio } {
+    let ns_op = elapsed_ns / iters
+    std.sys.Stdio.eprintln("${pad(label, 20)} | $iters | $ns_op | $allocs")
+    assert allocs == 0
+}
+
+/// Manual deadline span on the healthy path (span far under its 100 ms budget): (elapsed_ns, allocs).
+priv fn case_deadline(iters: u64) -> (u64, u64) {
+    for _ in 0..WARMUP {
+        let span = std.perf.trace.Span.begin_deadline("bench-deadline", CAT, 100_000_000)
+        std.perf.trace.Span.end(move span)
+    }
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        let span = std.perf.trace.Span.begin_deadline("bench-deadline", CAT, 100_000_000)
+        std.perf.trace.Span.end(move span)
+    }
+    let elapsed = std.perf.now_ns() - t0
+    (elapsed, std.perf.heap_allocs() - a0)
+}
+
+/// One flow id plus its start/end markers per iteration; returns the flow-id sum as a sink.
+priv fn case_flow(iters: u64) -> (u64, u64, u64) {
+    let sink = 0u64
+    for _ in 0..WARMUP {
+        let flow = std.perf.trace.next_flow_id()
+        std.perf.trace.flow_start("bench-flow", CAT, flow)
+        std.perf.trace.flow_end("bench-flow", CAT, flow)
+    }
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        let flow = std.perf.trace.next_flow_id()
+        std.perf.trace.flow_start("bench-flow", CAT, flow)
+        std.perf.trace.flow_end("bench-flow", CAT, flow)
+        sink += flow
+    }
+    let elapsed = std.perf.now_ns() - t0
+    (elapsed, std.perf.heap_allocs() - a0, sink)
+}
+
+/// `case_deadline` at a pre-interned site, without the name and category lookup.
+priv fn case_deadline_site(site: std.perf.trace.Site, iters: u64) -> (u64, u64) {
+    for _ in 0..WARMUP {
+        let span = std.perf.trace.Span.begin_deadline_site(site, 100_000_000)
+        std.perf.trace.Span.end(move span)
+    }
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        let span = std.perf.trace.Span.begin_deadline_site(site, 100_000_000)
+        std.perf.trace.Span.end(move span)
+    }
+    let elapsed = std.perf.now_ns() - t0
+    (elapsed, std.perf.heap_allocs() - a0)
+}
+
+/// `case_flow` at a pre-interned site, without the name and category lookups.
+priv fn case_flow_site(site: std.perf.trace.Site, iters: u64) -> (u64, u64, u64) {
+    let sink = 0u64
+    for _ in 0..WARMUP {
+        let flow = std.perf.trace.next_flow_id()
+        std.perf.trace.flow_start_site(site, flow)
+        std.perf.trace.flow_end_site(site, flow)
+    }
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        let flow = std.perf.trace.next_flow_id()
+        std.perf.trace.flow_start_site(site, flow)
+        std.perf.trace.flow_end_site(site, flow)
+        sink += flow
+    }
+    let elapsed = std.perf.now_ns() - t0
+    (elapsed, std.perf.heap_allocs() - a0, sink)
+}
+
+/// `@inline(never)` looped leaf eligible for `--trace-instrument` (`leaf_has_loop && inline_never`).
+/// When compiled with `--trace-instrument`, calling `traced_auto_leaf(1)` measures the exact
+/// compiler-emitted entry/exit hook overhead across OFF, suppressed, and published modes.
+@inline(never)
+priv fn traced_auto_leaf(n: u64) -> u64 {
+    let acc = 0u64
+    for i in 0..n {
+        acc = acc.wrapping_add(std.u64.black_box(i))
+    }
+    acc
+}
+
+/// Calls the compiler-instrumented `@inline(never)` looped leaf `iters` times.
+priv fn case_auto(iters: u64) -> (u64, u64) {
+    let sink = 0u64
+    for _ in 0..WARMUP {
+        sink = sink.wrapping_add(traced_auto_leaf(1u64))
+    }
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        sink = sink.wrapping_add(traced_auto_leaf(1u64))
+    }
+    let elapsed = std.perf.now_ns() - t0
+    let _ = std.u64.black_box(sink)
+    (elapsed, std.perf.heap_allocs() - a0)
+}
+
+/// Timed manual-span wrapper returning (elapsed_ns, allocs) for the row.
+priv fn timed_span(site: std.perf.trace.Site, iters: u64) -> (u64, u64) {
+    for _ in 0..WARMUP {
+        let span = std.perf.trace.Span.begin_site(site)
+        std.perf.trace.Span.end(move span)
+    }
+    let a0 = std.perf.heap_allocs()
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        let span = std.perf.trace.Span.begin_site(site)
+        std.perf.trace.Span.end(move span)
+    }
+    let elapsed = std.perf.now_ns() - t0
+    (elapsed, std.perf.heap_allocs() - a0)
+}
+
+/// Removes the scratch capture directory; a failure only leaves it behind.
+priv fn cleanup(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { e => { let _ = e; false } }
+}
+
+/// `.btrm` open+map latency over `OPEN_ITERS` fresh captures: (median ns, avg ns, allocs).
+priv fn open_case(dir: str) -> (u64, u64, u64) needs { std.sys.Fs } {
+    let samples: Vec<u64> = Vec.with_capacity(OPEN_ITERS)
+    let a0 = std.perf.heap_allocs()
+    for i in 0..OPEN_ITERS {
+        let path = "$dir/open_$i.btrm"
+        let t0 = std.perf.now_ns()
+        assert std.perf.trace.start_to_path(path, 0)
+        std.perf.trace.stop()
+        let dt = std.perf.now_ns() - t0
+        samples.push(dt)
+    }
+    let allocs = std.perf.heap_allocs() - a0
+    samples.sort()
+    let total = 0u64
+    for s in samples.view_of() { total += s }
+    let median = if OPEN_ITERS >= 2 {
+        (samples[OPEN_ITERS / 2 - 1] + samples[OPEN_ITERS / 2]) / 2
+    } else {
+        samples[0]
+    }
+    (median, total / OPEN_ITERS, allocs)
+}
+
+/// Asserts that `path` was flushed and has at least `min_bytes` on disk after `stop()`,
+/// so a silent no-op publication regression cannot keep the benchmark green.
+priv fn assert_nonempty_capture(path: str, min_bytes: u64) needs { std.sys.Fs } {
+    let sz: u64 = try { std.sys.Fs.stat(path)?.len } catch { e => { let _ = e; 0u64 } }
+    assert sz >= min_bytes
+}
+
+priv fn run(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${pad("case", 20)} | iters | ns/op | allocs")
+
+    // (a) Manual span with tracing stopped.
+    std.perf.trace.stop()
+    assert !std.perf.trace.is_active()
+    let site_off = std.perf.trace.Site.intern("bench-span", CAT)
+    let (ns_off, al_off) = timed_span(site_off, N_OFF)
+    report("manual_span_off", N_OFF, ns_off, al_off)
+
+    // (b) Manual span into an active `.btr` capture.
+    let manual_btr = "$dir/manual.btr"
+    assert std.perf.trace.start_to_path(manual_btr, 0)
+    let site_btr = std.perf.trace.Site.intern("bench-span", CAT)
+    let (ns_btr, al_btr) = timed_span(site_btr, N)
+    assert std.perf.trace.flush()
+    std.perf.trace.stop()
+    assert_nonempty_capture(manual_btr, 4096)
+    report("manual_span_btr", N, ns_btr, al_btr)
+
+    // (c) Manual span into an active `.btrm` capture.
+    let manual_btrm = "$dir/manual.btrm"
+    assert std.perf.trace.start_to_path(manual_btrm, 0)
+    let site_btrm = std.perf.trace.Site.intern("bench-span", CAT)
+    let (ns_btrm, al_btrm) = timed_span(site_btrm, N)
+    assert std.perf.trace.flush()
+    std.perf.trace.stop()
+    assert_nonempty_capture(manual_btrm, 1_048_576)
+    report("manual_span_btrm", N, ns_btrm, al_btrm)
+
+    // (d) Manual deadline span, healthy path, into an active `.btr` capture.
+    let deadline_btr = "$dir/deadline.btr"
+    assert std.perf.trace.start_to_path(deadline_btr, 0)
+    let (ns_dl, al_dl) = case_deadline(N)
+    assert std.perf.trace.flush()
+    std.perf.trace.stop()
+    assert_nonempty_capture(deadline_btr, 4096)
+    report("manual_deadline_ok", N, ns_dl, al_dl)
+
+    // (d2) The same deadline span at a pre-interned site.
+    let deadline_site_btr = "$dir/deadline_site.btr"
+    assert std.perf.trace.start_to_path(deadline_site_btr, 0)
+    let site_dl = std.perf.trace.Site.intern("bench-deadline", CAT)
+    let (ns_dls, al_dls) = case_deadline_site(site_dl, N)
+    assert std.perf.trace.flush()
+    std.perf.trace.stop()
+    assert_nonempty_capture(deadline_site_btr, 4096)
+    report("manual_deadline_site", N, ns_dls, al_dls)
+
+    // (e) Flow start/end into an active `.btr` capture.
+    let flow_btr = "$dir/flow.btr"
+    assert std.perf.trace.start_to_path(flow_btr, 0)
+    let (ns_fl, al_fl, sink) = case_flow(N)
+    assert std.perf.trace.flush()
+    std.perf.trace.stop()
+    assert sink != 0
+    assert_nonempty_capture(flow_btr, 4096)
+    report("flow_start_end", N, ns_fl, al_fl)
+
+    // (e2) The same flow markers at a pre-interned site.
+    let flow_site_btr = "$dir/flow_site.btr"
+    assert std.perf.trace.start_to_path(flow_site_btr, 0)
+    let site_fl = std.perf.trace.Site.intern("bench-flow", CAT)
+    let (ns_fls, al_fls, site_sink) = case_flow_site(site_fl, N)
+    assert std.perf.trace.flush()
+    std.perf.trace.stop()
+    assert site_sink != 0
+    assert_nonempty_capture(flow_site_btr, 4096)
+    report("flow_site_start_end", N, ns_fls, al_fls)
+
+    // (f0) Auto-instrumented leaf with tracing stopped (measures disabled hook cost).
+    std.perf.trace.stop()
+    let (ns_aoff, al_aoff) = case_auto(N_OFF)
+    report("auto_hook_off", N_OFF, ns_aoff, al_aoff)
+
+    // (f) Auto spans fully suppressed (100 us floor vs sub-us spans).
+    let auto_sup_btr = "$dir/auto_suppressed.btr"
+    assert std.perf.trace.start_to_path(auto_sup_btr, 100_000)
+    let (ns_as, al_as) = case_auto(N)
+    assert std.perf.trace.flush()
+    std.perf.trace.stop()
+    assert_nonempty_capture(auto_sup_btr, 64)
+    report("auto_suppressed", N, ns_as, al_as)
+
+    // (g) Auto spans published into `.btr`.
+    let auto_pub_btr = "$dir/auto_pub.btr"
+    assert std.perf.trace.start_to_path(auto_pub_btr, 0)
+    let (ns_ab, al_ab) = case_auto(N)
+    assert std.perf.trace.flush()
+    std.perf.trace.stop()
+    assert_nonempty_capture(auto_pub_btr, 4096)
+    report("auto_published_btr", N, ns_ab, al_ab)
+
+    // (h) Auto spans published into `.btrm`.
+    let auto_pub_btrm = "$dir/auto_pub.btrm"
+    assert std.perf.trace.start_to_path(auto_pub_btrm, 0)
+    let (ns_am, al_am) = case_auto(N)
+    assert std.perf.trace.flush()
+    std.perf.trace.stop()
+    assert_nonempty_capture(auto_pub_btrm, 1_048_576)
+    report("auto_published_btrm", N, ns_am, al_am)
+
+    // (i) `.btrm` open+map latency; not a hot path, so allocations are reported, not asserted.
+    let (median_ns, avg_ns, open_allocs) = open_case(dir)
+    std.sys.Stdio.eprintln("${pad("btrm_open_us", 20)} | $OPEN_ITERS | ${median_ns / 1000} us/op median (${avg_ns / 1000} us/op avg) | $open_allocs")
+    std.sys.Stdio.eprintln("btrm_open_us median_us=${median_ns / 1000} avg_us=${avg_ns / 1000} median_ns=$median_ns avg_ns=$avg_ns iters=$OPEN_ITERS")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let base = if tmp.is_empty() { "/tmp" } else { tmp }
+        let dir = "$base/blood-trace-bench-${std.os.current_pid()}"
+        let made: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { e => { let _ = e; false } }
+        if !made { return 2 }
+        defer cleanup(dir)
+        run(dir)
+        0
+    }
+}
+

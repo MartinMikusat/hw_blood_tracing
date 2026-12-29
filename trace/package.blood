@@ -1,0 +1,9 @@
+/// `blood_tracing`: standalone pure-Blood BTR1 (.btr) and BTRM (.btrm) trace decoder,
+/// hitch/watchdog analyzer, compare engine, and Perfetto / NDJSON / folded stack exporter.
+Package {
+    name: "blood_tracing"
+    version: "0.1.0"
+    src: "."
+    caps: [.Fs, .Clock, .Process]
+    test_caps: [.Fs, .Clock, .Process, .Stdio]
+}

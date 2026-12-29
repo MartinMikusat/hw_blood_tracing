@@ -1,0 +1,626 @@
+// Role: Render summaries, comparisons, timelines and folded stacks.
+// Wiring: Perfetto and NDJSON share sorting, filtering and name resolution.
+namespace blood_tracing;
+
+/// Per-thread rollup: record counts, span time and loss seeded from `SEC_THREADS`.
+priv struct TraceThreadSummary {
+    priv tid: u64,
+    priv manual_records: u64,
+    priv auto_records: u64,
+    priv total_span_ns: u64,
+    priv hitch_count: u64,
+    priv suppressed: u64,
+    priv overwritten: u64,
+    priv incomplete: u64,
+    priv shadow_overflows: u64,
+}
+
+priv fn trace_js(s: str) -> str { std.json.encode(s) }
+
+priv fn trace_hex_id(data: TraceFileData) -> str {
+    let digits = "0123456789abcdef"
+    let s = ""
+    for b in data.header.image_id.view_of() {
+        s.push(digits[b.to_u64() / 16u64..b.to_u64() / 16u64 + 1u64])
+        s.push(digits[b.to_u64() % 16u64..b.to_u64() % 16u64 + 1u64])
+    }
+    s
+}
+
+priv fn trace_thread_summary_idx(mut summaries: Vec<TraceThreadSummary>, mut by_tid: Map<u64, u64>, tid: u64) -> u64 {
+    if by_tid.lookup(tid) is .Some(i) { return i }
+    by_tid.insert(tid, summaries.len())
+    summaries.push(TraceThreadSummary { tid, manual_records: 0u64, auto_records: 0u64, total_span_ns: 0u64, hitch_count: 0u64, suppressed: 0u64, overwritten: 0u64, incomplete: 0u64, shadow_overflows: 0u64 })
+    summaries.len() - 1u64
+}
+
+priv fn trace_thread_summary_rec(mut summaries: Vec<TraceThreadSummary>, mut by_tid: Map<u64, u64>, rec: TraceRecord, manual: bool) {
+    let idx = trace_thread_summary_idx(mut summaries, mut by_tid, rec.tid)
+    if manual { summaries[idx].manual_records += 1u64 } else { summaries[idx].auto_records += 1u64 }
+    if rec.kind == TRACE_REC_MANUAL_SPAN || rec.kind == TRACE_REC_AUTO_SPAN || rec.kind == TRACE_REC_ASYNC_INTERVAL {
+        summaries[idx].total_span_ns = trace_add_sat(summaries[idx].total_span_ns, rec.dur_ns)
+    }
+    if rec.flags & TRACE_FLAG_HITCH != 0u8 { summaries[idx].hitch_count += 1u64 }
+}
+
+/// Per-thread rollup seeded from `SEC_THREADS` plus any record-only tids, sorted by
+/// descending span time, then descending record count, then ascending tid.
+priv fn trace_thread_summaries(data: TraceFileData) -> Vec<TraceThreadSummary> {
+    let summaries: Vec<TraceThreadSummary> = []
+    let by_tid: Map<u64, u64> = Map.new()
+    for t in data.threads.view_of() {
+        match by_tid.lookup(t.tid) {
+            .Some(idx) => {
+                summaries[idx].suppressed = trace_add_sat(summaries[idx].suppressed, t.suppressed)
+                summaries[idx].overwritten = trace_add_sat(summaries[idx].overwritten, t.overwritten)
+                summaries[idx].incomplete = trace_add_sat(summaries[idx].incomplete, t.incomplete)
+                summaries[idx].shadow_overflows = trace_add_sat(summaries[idx].shadow_overflows, t.shadow_overflows)
+            }
+            .None => {
+                by_tid.insert(t.tid, summaries.len())
+                summaries.push(TraceThreadSummary { tid: t.tid, manual_records: 0u64, auto_records: 0u64, total_span_ns: 0u64, hitch_count: 0u64, suppressed: t.suppressed, overwritten: t.overwritten, incomplete: t.incomplete, shadow_overflows: t.shadow_overflows })
+            }
+        }
+    }
+    for r in data.manual_records.view_of() { trace_thread_summary_rec(mut summaries, mut by_tid, r, true) }
+    for r in data.auto_records.view_of() { trace_thread_summary_rec(mut summaries, mut by_tid, r, false) }
+    summaries.sort_by(|a: TraceThreadSummary, b: TraceThreadSummary| -> std.Ordering {
+        if a.total_span_ns != b.total_span_ns { return b.total_span_ns.cmp(a.total_span_ns) }
+        let ac = a.manual_records + a.auto_records
+        let bc = b.manual_records + b.auto_records
+        if ac != bc { return bc.cmp(ac) }
+        a.tid.cmp(b.tid)
+    })
+    move summaries
+}
+
+/// Group filtered sites before applying the display limit. Auto sites carry a file in cat.
+priv fn trace_category_stats(stats: Vec<TraceSiteStat>) -> Vec<TraceCategoryStat> {
+    let categories: Vec<TraceCategoryStat> = []
+    let by_cat: Map<str, u64> = Map.new()
+    for s in stats.view_of() {
+        let key = if s.is_auto { "a:" } else { "m:${s.cat}" }
+        let idx: u64 = match by_cat.lookup(key) {
+            .Some(i) => i
+            .None => {
+                let i = categories.len()
+                by_cat.insert(move key, i)
+                let cat = if s.is_auto { "auto" } else if s.cat == "" { "(uncategorized)" } else { s.cat.clone() }
+                categories.push(TraceCategoryStat { cat, is_auto: s.is_auto })
+                i
+            }
+        }
+        categories[idx].count = trace_add_sat(categories[idx].count, s.count)
+        categories[idx].total_ns = trace_add_sat(categories[idx].total_ns, s.total_ns)
+        categories[idx].self_ns = trace_add_sat(categories[idx].self_ns, s.self_ns)
+        categories[idx].hitch_count = trace_add_sat(categories[idx].hitch_count, s.hitch_count)
+    }
+    categories.sort_by(|a: TraceCategoryStat, b: TraceCategoryStat| -> std.Ordering {
+        if a.self_ns != b.self_ns { return b.self_ns.cmp(a.self_ns) }
+        if a.total_ns != b.total_ns { return b.total_ns.cmp(a.total_ns) }
+        a.cat.cmp(b.cat)
+    })
+    move categories
+}
+
+/// Summarize capture loss, inclusive and exclusive spans, hitches and flow latency.
+pub fn render_trace_tty(data: TraceFileData, filter: str = "", limit: u64 = 15u64) -> str {
+    let stats = trace_aggregate(data, filter)
+    let hitches = trace_hitches(data, filter, limit)
+    let hitch_summary = trace_hitch_summary(data, filter)
+    let loss_total: u64 = trace_loss_total(data.loss)
+    let text = if data.header.is_btrm {
+        "trace: pid=${data.header.pid} clock_domain=${data.header.clock_domain} format=btrm records=${data.manual_records.len() + data.auto_records.len()}"
+    } else {
+        "trace: pid=${data.header.pid} clock_domain=${data.header.clock_domain} sections=${data.header.section_count} records=${data.manual_records.len() + data.auto_records.len()}"
+    }
+    if data.header.flags & TRACE_HEADER_FLAG_CRASH != 0u32 { text.push(" crash=true") }
+    if data.header.flags & TRACE_HEADER_FLAG_HITCH != 0u32 { text.push(" hitch_dump=true") }
+    let dropped = trace_dropped_frames(data.manual_records)
+    if dropped > 0u64 { text.push(" dropped_frames=${dropped}") }
+    text.push("\n")
+    if data.header.flags & TRACE_HEADER_FLAG_CATALOG_TRUNCATED != 0u32 {
+        text.push("NOTE: auto catalog truncated at 512 KiB live cap; some auto spans may show raw fn_<id>\n")
+    }
+    if trace_missing_auto_catalog(data) {
+        text.push("WARNING: auto records present without auto catalog; function names unresolved\n")
+    }
+    if loss_total > 0u64 {
+        text.push("LOSS: suppressed=${data.loss.suppressed} overwritten=${data.loss.overwritten} incomplete=${data.loss.incomplete} shadow_overflows=${data.loss.shadow_overflows} dropped_sites=${data.loss.dropped_sites} total=$loss_total\n")
+    }
+    let thread_summaries = trace_thread_summaries(data)
+    if thread_summaries.len() > 1u64 {
+        text.push("threads:\n")
+        for i in 0..trace_cap(thread_summaries.len(), limit) {
+            let t = thread_summaries[i]
+            text.push("  tid=${t.tid} manual=${t.manual_records} auto=${t.auto_records} total_ns=${t.total_span_ns} hitches=${t.hitch_count}")
+            if t.suppressed != 0u64 { text.push(" suppressed=${t.suppressed}") }
+            if t.overwritten != 0u64 { text.push(" overwritten=${t.overwritten}") }
+            text.push("\n")
+        }
+    }
+    let categories = trace_category_stats(stats)
+    if categories.len() > 1u64 {
+        text.push("categories:\n")
+        let has_auto_cat = false
+        for c in categories.view_of() {
+            if c.is_auto { has_auto_cat = true }
+        }
+        for i in 0..trace_cap(categories.len(), limit) {
+            let c = categories[i]
+            let label: str = if !c.is_auto && c.cat == "auto" && has_auto_cat { "manual:auto" } else { c.cat }
+            text.push("  ${label} self_ns=${c.self_ns} total_ns=${c.total_ns} count=${c.count}")
+            if c.hitch_count != 0u64 { text.push(" hitches=${c.hitch_count}") }
+            text.push("\n")
+        }
+    }
+    text.push("top spans (total_ns):\n")
+    for i in 0..trace_cap(stats.len(), limit) {
+        text.push("  ${stats[i].name} count=${stats[i].count} total_ns=${stats[i].total_ns} self_ns=${stats[i].self_ns} max_ns=${stats[i].max_ns} min_ns=${stats[i].min_ns} p50_ns=${stats[i].p50_ns} p95_ns=${stats[i].p95_ns} p99_ns=${stats[i].p99_ns} hitches=${stats[i].hitch_count}\n")
+    }
+    if !stats.is_empty() {
+        let self_stats = trace_top_self(stats)
+        text.push(if loss_total > 0u64 { "top self-time (self_ns, measured window):\n" } else { "top self-time (self_ns):\n" })
+        for i in 0..trace_cap(self_stats.len(), limit) {
+            let s = self_stats[i]
+            text.push("  ${s.name} self_ns=${s.self_ns} total_ns=${s.total_ns} count=${s.count}\n")
+        }
+    }
+    let freezes = trace_watchdog_freezes(data, filter)
+    if !freezes.is_empty() {
+        text.push("WATCHDOG FREEZES:\n")
+        for f in freezes.view_of() {
+            text.push("  ts_ns=${f.ts_ns} tid=${f.tid} stall_ns=${f.stall_ns} active=${f.active_name}")
+            if f.active_auto && f.active_source != "" {
+                text.push(" (${f.active_source}:${f.active_line})")
+            }
+            text.push(" in_flight_ns=${f.in_flight_ns}\n")
+        }
+    }
+    if hitch_summary.warnings > 0u64 {
+        text.push("HITCHES: warnings=${hitch_summary.warnings} criticals=${hitch_summary.criticals} peak_ratio=${format_ms_per_s(hitch_summary.peak_ratio_ns_per_s)} (${hitch_summary.severity}) total_excess_ns=${hitch_summary.total_excess_ns}\n")
+    }
+    if hitches.len() > 0u64 {
+        text.push("hitches:\n")
+        for i in 0..trace_cap(hitches.len(), limit) {
+            text.push("  ${hitches[i].name} tid=${hitches[i].tid} start_ns=${hitches[i].start_ns} dur_ns=${hitches[i].dur_ns} depth=${hitches[i].depth}")
+            for j in 0..hitches[i].culprits.len() {
+                text.push(if j == 0u64 { " culprits: " } else { ", " })
+                let ns = hitches[i].culprits[j].overlap_ns
+                text.push("${hitches[i].culprits[j].name} (")
+                if ns < 100_000u64 {
+                    text.push("${ns}ns)")
+                } else {
+                    text.push("${ns / 1_000_000u64}.${ns / 100_000u64 % 10u64}ms)")
+                }
+            }
+            text.push("\n")
+        }
+    }
+    let flow_stats = trace_flow_stats(data, filter)
+    if !flow_stats.is_empty() {
+        text.push("flow latencies (start -> end):\n")
+        for i in 0..trace_cap(flow_stats.len(), limit) {
+            let f = flow_stats[i]
+            text.push("  ${f.name} count=${f.count} closed=${f.closed} open=${f.open} p50_ns=${f.p50_ns} p95_ns=${f.p95_ns} p99_ns=${f.p99_ns} max_ns=${f.max_ns}\n")
+        }
+    }
+    text
+}
+
+priv fn trace_json_sites(mut out: std.bytes.Bytes, stats: Vec<TraceSiteStat>, limit: u64) {
+    for i in 0..trace_cap(stats.len(), limit) {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"name\":${trace_js(stats[i].name)},\"cat\":${trace_js(stats[i].cat)},\"count\":${stats[i].count},\"total_ns\":${stats[i].total_ns},\"self_ns\":${stats[i].self_ns},\"max_ns\":${stats[i].max_ns},\"min_ns\":${stats[i].min_ns},\"p50_ns\":${stats[i].p50_ns},\"p95_ns\":${stats[i].p95_ns},\"p99_ns\":${stats[i].p99_ns},\"hitch_count\":${stats[i].hitch_count}}")
+    }
+}
+
+/// Compact agent-friendly `--json` (`schema_version: 1`).
+pub fn render_trace_json(data: TraceFileData, filter: str = "", limit: u64 = 15u64) -> str {
+    let stats = trace_aggregate(data, filter)
+    let hitches = trace_hitches(data, filter, limit)
+    let hitch_summary = trace_hitch_summary(data, filter)
+    let flows = trace_flows(data)
+    let overlaps = trace_overlaps(data)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":1,\"header\":{\"pid\":")
+    out.push_u64(data.header.pid)
+    out.push_str(",\"flags\":")
+    out.push_u64(data.header.flags.to_u64())
+    if data.header.flags & TRACE_HEADER_FLAG_CATALOG_TRUNCATED != 0u32 {
+        out.push_str(",\"catalog_truncated\":true")
+    }
+    out.push_str(",\"crash\":")
+    out.push_str(if data.header.flags & TRACE_HEADER_FLAG_CRASH != 0u32 { "true" } else { "false" })
+    out.push_str(",\"hitch_dump\":")
+    out.push_str(if data.header.flags & TRACE_HEADER_FLAG_HITCH != 0u32 { "true" } else { "false" })
+    out.push_str(",\"clock_domain\":")
+    out.push_u64(data.header.clock_domain.to_u64())
+    out.push_str(",\"clock_freq_hz\":")
+    out.push_u64(data.header.clock_freq_hz)
+    out.push_str(",\"anchor_mono_ns\":")
+    out.push_u64(data.header.anchor_mono_ns)
+    out.push_str(",\"anchor_wall_ns\":")
+    out.push_u64(data.header.anchor_wall_ns)
+    out.push_str(",\"image_id\":")
+    out.push_str(trace_js(trace_hex_id(data)))
+    out.push_str(",\"text_load_addr\":")
+    out.push_u64(data.header.text_load_addr)
+    out.push_str(",\"section_count\":")
+    out.push_u64(data.header.section_count.to_u64())
+    out.push_str(",\"manual_records\":")
+    out.push_u64(data.manual_records.len())
+    out.push_str(",\"auto_records\":")
+    out.push_u64(data.auto_records.len())
+    if trace_missing_auto_catalog(data) { out.push_str(",\"missing_auto_catalog\":true") }
+    out.push_str("},\"loss\":{\"suppressed\":")
+    out.push_u64(data.loss.suppressed)
+    out.push_str(",\"overwritten\":")
+    out.push_u64(data.loss.overwritten)
+    out.push_str(",\"incomplete\":")
+    out.push_u64(data.loss.incomplete)
+    out.push_str(",\"shadow_overflows\":")
+    out.push_u64(data.loss.shadow_overflows)
+    out.push_str(",\"dropped_sites\":")
+    out.push_u64(data.loss.dropped_sites)
+    out.push_str(",\"total\":")
+    out.push_u64(trace_loss_total(data.loss))
+    out.push_str("},\"dropped_frames\":")
+    out.push_u64(trace_dropped_frames(data.manual_records))
+    out.push_str(",\"top_spans\":[")
+    trace_json_sites(mut out, stats, limit)
+    out.push_str("],\"top_self\":[")
+    trace_json_sites(mut out, trace_top_self(stats), limit)
+    out.push_str("],\"hitches\":[")
+    for i in 0..trace_cap(hitches.len(), limit) {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"name\":${trace_js(hitches[i].name)},\"tid\":${hitches[i].tid},\"start_ns\":${hitches[i].start_ns},\"dur_ns\":${hitches[i].dur_ns},\"flags\":${hitches[i].flags},\"depth\":${hitches[i].depth},\"culprits\":[")
+        for j in 0..hitches[i].culprits.len() {
+            if j > 0u64 { out.push_byte(',') }
+            out.push_str("{\"name\":${trace_js(hitches[i].culprits[j].name)},\"overlap_ns\":${hitches[i].culprits[j].overlap_ns}}")
+        }
+        out.push_str("]}")
+    }
+    out.push_str("],\"watchdog_freezes\":[")
+    let freezes = trace_watchdog_freezes(data, filter)
+    for i in 0..freezes.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let f = freezes[i]
+        out.push_str("{\"ts_ns\":${f.ts_ns},\"tid\":${f.tid},\"stall_ns\":${f.stall_ns},\"in_flight_ns\":${f.in_flight_ns},\"active_name\":${trace_js(f.active_name)},\"active_source\":${trace_js(f.active_source)},\"active_line\":${f.active_line},\"active_auto\":${f.active_auto}}")
+    }
+    out.push_str("],\"hitch_summary\":")
+    trace_hitch_summary_push(mut out, hitch_summary)
+    out.push_str(",\"explicit_flows\":[")
+    for i in 0..trace_cap(flows.len(), limit) {
+        if i > 0u64 { out.push_byte(',') }
+        let end_json: str = match flows[i].end_ns { .Some(v) => "$v", .None => "null" }
+        out.push_str("{\"flow_id\":${flows[i].flow_id},\"name\":${trace_js(flows[i].name)},\"steps\":${flows[i].steps},\"start_ns\":${flows[i].start_ns},\"end_ns\":$end_json,\"closed\":${flows[i].closed}}")
+    }
+    let flow_stats = trace_group_flows(flows, filter)
+    out.push_str("],\"flow_stats\":[")
+    for i in 0..trace_cap(flow_stats.len(), limit) {
+        if i > 0u64 { out.push_byte(',') }
+        let f = flow_stats[i]
+        out.push_str("{\"name\":${trace_js(f.name)},\"count\":${f.count},\"closed\":${f.closed},\"open\":${f.open},\"p50_ns\":${f.p50_ns},\"p95_ns\":${f.p95_ns},\"p99_ns\":${f.p99_ns},\"max_ns\":${f.max_ns}}")
+    }
+    out.push_str("],\"inferred_overlaps\":[")
+    for i in 0..trace_cap(overlaps.len(), limit) {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"a\":${trace_js(overlaps[i].a)},\"b\":${trace_js(overlaps[i].b)},\"tid\":${overlaps[i].tid},\"overlap_ns\":${overlaps[i].overlap_ns}}")
+    }
+    let thread_summaries = trace_thread_summaries(data)
+    out.push_str("],\"threads\":[")
+    for i in 0..trace_cap(thread_summaries.len(), limit) {
+        if i > 0u64 { out.push_byte(',') }
+        let t = thread_summaries[i]
+        out.push_str("{\"tid\":${t.tid},\"manual_records\":${t.manual_records},\"auto_records\":${t.auto_records},\"total_span_ns\":${t.total_span_ns},\"hitch_count\":${t.hitch_count},\"suppressed\":${t.suppressed},\"overwritten\":${t.overwritten},\"incomplete\":${t.incomplete},\"shadow_overflows\":${t.shadow_overflows}}")
+    }
+    let categories = trace_category_stats(stats)
+    out.push_str("],\"categories\":[")
+    for i in 0..trace_cap(categories.len(), limit) {
+        if i > 0u64 { out.push_byte(',') }
+        let c = categories[i]
+        out.push_str("{\"cat\":${trace_js(c.cat)},\"auto\":${c.is_auto},\"count\":${c.count},\"total_ns\":${c.total_ns},\"self_ns\":${c.self_ns},\"hitch_count\":${c.hitch_count}}")
+    }
+    out.push_str("]}")
+    (try out.to_str()).ok() ?? "{}"
+}
+
+
+// === Section: Timeline exports (trace_events) ===
+
+pub fn render_trace_perfetto(data: TraceFileData, filter: str = "") -> std.bytes.Bytes {
+    trace_events(data, filter, true)
+}
+
+/// Offline NDJSON export as UTF-8 bytes: one compact JSON object per line, sorted by
+/// `(ts_ns, tid, seq)`, with a uniform key set on every row so DuckDB `read_ndjson_auto`
+/// infers one clean schema and `jq` can consume the stream directly. Manual spans carry
+/// their site `cat`. Watchdog freezes identify the active frame in `active_name`.
+/// Auto spans and freezes attributed to auto functions carry the catalog `file` and `line`.
+pub fn render_trace_ndjson(data: TraceFileData, filter: str = "") -> std.bytes.Bytes {
+    trace_events(data, filter, false)
+}
+
+priv fn trace_events(data: TraceFileData, filter: str, perfetto: bool) -> std.bytes.Bytes {
+    let sites = trace_site_lookup(data)
+    let catalog = trace_catalog_lookup(data)
+    let all: Vec<TraceRecord> = Vec.with_capacity(data.manual_records.len() + data.auto_records.len())
+    for r in data.manual_records.view_of() { all.push(r.clone()) }
+    for r in data.auto_records.view_of() { all.push(r.clone()) }
+    all.sort_by(|a: TraceRecord, b: TraceRecord| -> std.Ordering {
+        let by_ts = a.start_ns.cmp(b.start_ns)
+        if !(by_ts is std.Ordering.Equal) { return by_ts }
+        let by_tid = a.tid.cmp(b.tid)
+        if !(by_tid is std.Ordering.Equal) { return by_tid }
+        a.seq.cmp(b.seq)
+    })
+    let out = std.bytes.Bytes.new()
+    if perfetto { out.push_str("{\"traceEvents\":[") }
+    let emitted = false
+    for rec in all.view_of() {
+        let (name, cat_or_file) = trace_record_name(sites, catalog, rec)
+        if !trace_name_matches(name, filter) { continue }
+        let ph = if rec.kind == TRACE_REC_INSTANT {
+            "i"
+        } else if rec.kind == TRACE_REC_FLOW_START {
+            "s"
+        } else if rec.kind == TRACE_REC_FLOW_STEP {
+            "t"
+        } else if rec.kind == TRACE_REC_FLOW_END {
+            "f"
+        } else if rec.kind == TRACE_REC_COUNTER {
+            "C"
+        } else {
+            "X"
+        }
+        let (cat, file, line, active_name): (str, str, u32, str) = if rec.auto {
+            let auto_line = match catalog.get_view(rec.site_id) {
+                .Some(hit) => hit.line,
+                .None => 0u32,
+            }
+            ("", cat_or_file, auto_line, "")
+        } else if trace_is_watchdog_freeze(rec, name, cat_or_file) {
+            let (active, source, active_line, active_auto) = trace_decode_watchdog_active(sites, catalog, rec.arg1)
+            if active_auto { (cat_or_file, source, active_line, active) } else { (cat_or_file, "", 0u32, active) }
+        } else {
+            (cat_or_file, "", 0u32, "")
+        }
+        let hitch = rec.flags & TRACE_FLAG_HITCH != 0u8
+        let gpu = rec.flags & TRACE_FLAG_GPU != 0u8
+        let unwound = rec.flags & TRACE_FLAG_UNWOUND != 0u8
+        let dropped_frame = trace_is_dropped_frame(rec)
+        if perfetto {
+            if emitted { out.push_byte(',') }
+            emitted = true
+            out.push_str("{\"ph\":\"$ph\",\"name\":${trace_js(name)},\"cat\":${trace_js(cat)},\"pid\":${data.header.pid},\"tid\":${rec.tid},\"ts\":${rec.start_ns / 1000u64}")
+            if ph == "X" {
+                out.push_str(",\"dur\":${rec.dur_ns / 1000u64}")
+            } else if ph == "i" {
+                out.push_str(",\"s\":\"t\"")
+            } else if ph == "s" || ph == "t" || ph == "f" {
+                out.push_str(",\"id\":${rec.flow_id}")
+                if ph == "f" { out.push_str(",\"bp\":\"e\"") }
+            }
+            if ph == "C" {
+                out.push_str(",\"args\":{\"value\":${rec.arg0}}")
+            } else {
+                out.push_str(",\"args\":{\"depth\":${rec.depth},\"hitch\":$hitch,\"gpu\":$gpu,\"unwound\":$unwound,\"dropped_frame\":$dropped_frame")
+                out.push_str(",\"arg0\":${rec.arg0},\"arg1\":${rec.arg1},\"arg_meta\":${rec.arg_meta},\"file\":${trace_js(file)},\"line\":$line,\"active_name\":${trace_js(active_name)}}")
+            }
+            out.push_byte('}')
+            continue
+        }
+        out.push_str("{\"ph\":${trace_js(ph)},\"cat\":${trace_js(cat)},\"name\":${trace_js(name)},\"ts_ns\":${rec.start_ns},\"dur_ns\":${rec.dur_ns},\"tid\":${rec.tid},\"depth\":${rec.depth},\"flow_id\":${rec.flow_id},\"hitch\":${hitch},\"gpu\":${gpu},\"unwound\":${unwound},\"dropped_frame\":${dropped_frame},\"arg0\":${rec.arg0},\"arg1\":${rec.arg1},\"arg_meta\":${rec.arg_meta},\"file\":${trace_js(file)},\"line\":$line,\"active_name\":${trace_js(active_name)}}\n")
+    }
+    if perfetto { out.push_str("]}") }
+    out
+}
+
+priv fn trace_folded_frame(name: str) -> str {
+    name.replace(";", "_").replace("\n", "_").replace("\r", "_")
+}
+
+priv fn trace_folded_add(mut totals: Map<str, u64>, move stack: str, ns: u64) {
+    let prev = totals.lookup(stack) ?? 0u64
+    totals.insert(move stack, trace_add_sat(prev, ns))
+}
+
+priv fn trace_folded_records(
+    mut totals: Map<str, u64>, sites: Map<u32, (str, str)>, catalog: Map<u32, TraceAutoFn>,
+    records: Vec<TraceRecord>, parents: Vec<Option<u64>>, self_ns: Vec<u64>, filter: str,
+) {
+    let frames: Vec<(str, bool)> = Vec.with_capacity(records.len())
+    for rec in records.view_of() {
+        let (name, _cat) = trace_record_name(sites, catalog, rec)
+        frames.push((trace_folded_frame(name), trace_name_matches(name, filter)))
+    }
+    let path: Vec<u64> = Vec.with_capacity(256u64)
+    // Memoized ancestor-match per node (0 = unknown, 1 = false, 2 = true), filled
+    // iteratively so a filter costs O(N) total instead of re-walking deep chains.
+    let anc_match: Vec<u8> = Vec.filled(records.len(), 0u8)
+    let anc_stack: Vec<u64> = Vec.with_capacity(records.len())
+    for i in 0..records.len() {
+        let kind = records[i].kind
+        if records[i].dur_ns == 0u64 || (kind != TRACE_REC_MANUAL_SPAN && kind != TRACE_REC_ASYNC_INTERVAL && kind != TRACE_REC_AUTO_SPAN) { continue }
+        let matched = if filter == "" {
+            true
+        } else {
+            if anc_match[i] == 0u8 {
+                let at = i
+                let steps = 0u64
+                while anc_match[at] == 0u8 && steps < records.len() {
+                    if frames[at].1 {
+                        anc_match[at] = 2u8
+                        break
+                    }
+                    anc_stack.push(at)
+                    steps += 1u64
+                    let .Some(parent) = parents[at] else { break }
+                    at = parent
+                }
+                let anc_result: u8 = if anc_match[at] == 2u8 { 2u8 } else { 1u8 }
+                while !anc_stack.is_empty() {
+                    let top = anc_stack.len() - 1u64
+                    anc_match[anc_stack[top]] = anc_result
+                    anc_stack.truncate(top)
+                }
+                if anc_match[i] == 0u8 { anc_match[i] = anc_result }
+            }
+            anc_match[i] == 2u8
+        }
+        if !matched { continue }
+        // Keep only the innermost 256 frames for display; matching above has
+        // already accounted for every ancestor, however deep.
+        path.clear()
+        let at = i
+        let steps = 0u64
+        while steps < 256u64 {
+            path.push(at)
+            steps += 1u64
+            let .Some(parent) = parents[at] else { break }
+            at = parent
+        }
+        let stack = "${records[i].tid}"
+        for j in 0..path.len() {
+            stack.push(";")
+            stack.push(frames[path[path.len() - 1u64 - j]].0)
+        }
+        trace_folded_add(mut totals, move stack, self_ns[i])
+    }
+}
+
+/// Folded stacks in microseconds, charged by exclusive span time.
+pub fn render_trace_folded(data: TraceFileData, filter: str = "") -> std.bytes.Bytes {
+    let sites = trace_site_lookup(data)
+    let catalog = trace_catalog_lookup(data)
+    let totals: Map<str, u64> = Map.new()
+    let (manual_parents, manual_self) = trace_manual_tree(data.manual_records)
+    trace_folded_records(mut totals, sites, catalog, data.manual_records, manual_parents, manual_self, filter)
+    let (parents, self_ns) = trace_auto_tree(data.auto_records)
+    trace_folded_records(mut totals, sites, catalog, data.auto_records, parents, self_ns, filter)
+    let keys: Vec<str> = [key.clone() for key in totals.keys_view()]
+    keys.sort()
+    let text = std.bytes.Bytes.new()
+    for stack in keys.view_of() {
+        let ns = totals.lookup(stack) ?? 0u64
+        text.push_str("$stack ${ns / 1000u64}\n")
+    }
+    text
+}
+
+// === Section: Comparison reports (render_trace_compare) ===
+
+priv fn trace_signed_i64(v: i64) -> str {
+    if v >= 0i64 { "+$v" } else { "$v" }
+}
+
+priv fn trace_pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn trace_pad_left(s: str, width: u64) -> str {
+    let out = ""
+    if s.len() < width {
+        for _i in 0..(width - s.len()) { out.push(" ") }
+    }
+    out.push(s)
+    out
+}
+
+/// Aligned TTY delta table for `--trace-file candidate --compare baseline`.
+pub fn render_trace_compare_tty(report: TraceCompareReport, limit: u64 = 15u64) -> str {
+    let hitch_delta = trace_diff_i64(report.cand_hitch_total, report.base_hitch_total)
+    let loss_delta = trace_diff_i64(report.cand_loss_total, report.base_loss_total)
+    let text = "trace compare: regressed=${report.regressed}\n"
+    text.push("hitches: base=${report.base_hitch_total} cand=${report.cand_hitch_total} delta=${trace_signed_i64(hitch_delta)}\n")
+    if report.base_watchdog_freezes > 0u64 || report.cand_watchdog_freezes > 0u64 {
+        let delta = trace_diff_i64(report.cand_watchdog_freezes, report.base_watchdog_freezes)
+        text.push("watchdog freezes: base=${report.base_watchdog_freezes} cand=${report.cand_watchdog_freezes} delta=${trace_signed_i64(delta)}\n")
+    }
+    if report.base_hitches.warnings > 0u64 || report.cand_hitches.warnings > 0u64 {
+        text.push("HITCHES: warnings=${report.base_hitches.warnings} -> ${report.cand_hitches.warnings} criticals=${report.base_hitches.criticals} -> ${report.cand_hitches.criticals} peak_ratio=${format_ms_per_s(report.base_hitches.peak_ratio_ns_per_s)} -> ${format_ms_per_s(report.cand_hitches.peak_ratio_ns_per_s)} (${report.base_hitches.severity} -> ${report.cand_hitches.severity}) total_excess_ns=${report.base_hitches.total_excess_ns} -> ${report.cand_hitches.total_excess_ns}\n")
+    }
+    text.push("loss: base=${report.base_loss_total} cand=${report.cand_loss_total} delta=${trace_signed_i64(loss_delta)}\n")
+    if report.baseline_dropped_frames > 0u64 || report.candidate_dropped_frames > 0u64 {
+        text.push("dropped_frames: base=${report.baseline_dropped_frames} cand=${report.candidate_dropped_frames} delta=${trace_signed_i64(report.dropped_frames_delta)}\n")
+    }
+    if trace_cap(report.rows.len(), limit) < report.total_sites {
+        text.push("spans (showing ${trace_cap(report.rows.len(), limit)} of ${report.total_sites} sites):\n")
+    } else {
+        text.push("spans:\n")
+    }
+    text.push("  ${trace_pad_right("span", 24)} ${trace_pad_left("base_total", 12)} ${trace_pad_left("cand_total", 12)} ${trace_pad_left("delta", 12)} ${trace_pad_left("base_p95", 12)} ${trace_pad_left("cand_p95", 12)} hitches (base -> cand)\n")
+    for row in report.rows.view_of()[0..trace_cap(report.rows.len(), limit)] {
+        let base_total_s = "${row.base_total_ns}"
+        let cand_total_s = "${row.cand_total_ns}"
+        let delta_s = trace_signed_i64(row.delta_total_ns)
+        let base_p95_s = "${row.base_p95_ns}"
+        let cand_p95_s = "${row.cand_p95_ns}"
+        text.push("  ${trace_pad_right(row.name, 24)} ${trace_pad_left(base_total_s, 12)} ${trace_pad_left(cand_total_s, 12)} ${trace_pad_left(delta_s, 12)} ${trace_pad_left(base_p95_s, 12)} ${trace_pad_left(cand_p95_s, 12)} ${row.base_hitches} -> ${row.cand_hitches}\n")
+    }
+    if !report.flow_rows.is_empty() {
+        text.push("flow latencies (p95):\n")
+        text.push("  ${trace_pad_right("name", 24)} ${trace_pad_left("base_p95", 12)} ${trace_pad_left("cand_p95", 12)} ${trace_pad_left("delta_p95", 12)} ${trace_pad_left("base_max", 12)} ${trace_pad_left("cand_max", 12)} closed (base -> cand)\n")
+        for row in report.flow_rows.view_of()[0..trace_cap(report.flow_rows.len(), limit)] {
+            text.push("  ${trace_pad_right(row.name, 24)} ${trace_pad_left("${row.base_p95_ns}", 12)} ${trace_pad_left("${row.cand_p95_ns}", 12)} ${trace_pad_left(trace_signed_i64(row.delta_p95_ns), 12)}")
+            text.push(" ${trace_pad_left("${row.base_max_ns}", 12)} ${trace_pad_left("${row.cand_max_ns}", 12)} ${row.base_closed} -> ${row.cand_closed}\n")
+        }
+    }
+    text
+}
+
+/// Compact agent-friendly `--json` (`schema_version: 1`) for trace comparison.
+pub fn render_trace_compare_json(report: TraceCompareReport, limit: u64 = 15u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":1,\"mode\":\"trace_compare\",\"regressed\":${report.regressed}")
+    out.push_str(",\"hitches\":{\"baseline\":")
+    out.push_u64(report.base_hitch_total)
+    out.push_str(",\"candidate\":")
+    out.push_u64(report.cand_hitch_total)
+    out.push_str(",\"delta\":")
+    out.push_i64(trace_diff_i64(report.cand_hitch_total, report.base_hitch_total))
+    out.push_str("},\"watchdog_freezes\":{\"base\":")
+    out.push_u64(report.base_watchdog_freezes)
+    out.push_str(",\"cand\":")
+    out.push_u64(report.cand_watchdog_freezes)
+    out.push_str(",\"delta\":")
+    out.push_i64(trace_diff_i64(report.cand_watchdog_freezes, report.base_watchdog_freezes))
+    out.push_str("},\"dropped_frames\":{\"baseline\":")
+    out.push_u64(report.baseline_dropped_frames)
+    out.push_str(",\"candidate\":")
+    out.push_u64(report.candidate_dropped_frames)
+    out.push_str(",\"delta\":")
+    out.push_i64(report.dropped_frames_delta)
+    out.push_str("},\"hitch_summary\":{\"base\":")
+    trace_hitch_summary_push(mut out, report.base_hitches)
+    out.push_str(",\"cand\":")
+    trace_hitch_summary_push(mut out, report.cand_hitches)
+    out.push_str("},\"loss\":{\"baseline\":")
+    out.push_u64(report.base_loss_total)
+    out.push_str(",\"candidate\":")
+    out.push_u64(report.cand_loss_total)
+    out.push_str(",\"delta\":")
+    out.push_i64(trace_diff_i64(report.cand_loss_total, report.base_loss_total))
+    out.push_str("},\"total_sites\":")
+    out.push_u64(report.total_sites)
+    out.push_str(",\"shown_sites\":")
+    out.push_u64(trace_cap(report.rows.len(), limit))
+    out.push_str(",\"spans\":[")
+    for i in 0..trace_cap(report.rows.len(), limit) {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"name\":${trace_js(report.rows[i].name)},\"cat\":${trace_js(report.rows[i].cat)},\"base_count\":${report.rows[i].base_count},\"cand_count\":${report.rows[i].cand_count},\"base_total_ns\":${report.rows[i].base_total_ns},\"cand_total_ns\":${report.rows[i].cand_total_ns},\"delta_total_ns\":${report.rows[i].delta_total_ns},\"base_self_ns\":${report.rows[i].base_self_ns},\"cand_self_ns\":${report.rows[i].cand_self_ns},\"delta_self_ns\":${report.rows[i].delta_self_ns},\"base_p95_ns\":${report.rows[i].base_p95_ns},\"cand_p95_ns\":${report.rows[i].cand_p95_ns},\"delta_p95_ns\":${report.rows[i].delta_p95_ns},\"base_max_ns\":${report.rows[i].base_max_ns},\"cand_max_ns\":${report.rows[i].cand_max_ns},\"delta_max_ns\":${report.rows[i].delta_max_ns},\"base_hitches\":${report.rows[i].base_hitches},\"cand_hitches\":${report.rows[i].cand_hitches}}")
+    }
+    out.push_str("],\"flows\":[")
+    for i in 0..trace_cap(report.flow_rows.len(), limit) {
+        if i > 0u64 { out.push_byte(',') }
+        let row = report.flow_rows[i]
+        out.push_str("{\"name\":${trace_js(row.name)},\"base_count\":${row.base_count},\"cand_count\":${row.cand_count},\"base_closed\":${row.base_closed},\"cand_closed\":${row.cand_closed}")
+        out.push_str(",\"base_p95_ns\":${row.base_p95_ns},\"cand_p95_ns\":${row.cand_p95_ns},\"delta_p95_ns\":${row.delta_p95_ns}")
+        out.push_str(",\"base_max_ns\":${row.base_max_ns},\"cand_max_ns\":${row.cand_max_ns},\"delta_max_ns\":${row.delta_max_ns}}")
+    }
+    out.push_str("]}")
+    (try out.to_str()).ok() ?? "{}"
+}

@@ -1,0 +1,13 @@
+.blood/
+.DS_Store
+._*
+target/
+build/
+scratch/
+*.btr
+*.btrm
+*.perfetto.json
+*.ndjson
+*.folded
+*.profraw
+*.profdata

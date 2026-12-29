@@ -1,0 +1,275 @@
+/// `blood-trace` CLI proof: pure `parse_args` coverage for every subcommand, flag
+/// combination, and usage error, plus an in-process end-to-end run of `inspect`,
+/// `watch`, `export`, and `diff` against a tiny valid BTR1 capture in a `TempDir`.
+namespace blood_tracing_cli;
+
+/// A minimal valid BTR1 file: 96-byte header, version 1, header_bytes 96,
+/// section_count 0, clock_freq_hz 1_000_000_000, pid 4242. No sections, no records.
+priv fn tiny_btr() -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(96u64, 0u8)
+    bytes[0] = 0x42u8
+    bytes[1] = 0x54u8
+    bytes[2] = 0x52u8
+    bytes[3] = 0x31u8
+    bytes[8] = 1u8
+    bytes[25] = 0xCAu8
+    bytes[26] = 0x9Au8
+    bytes[27] = 0x3Bu8
+    bytes[48] = 0x92u8
+    bytes[49] = 0x10u8
+    bytes[84] = 96u8
+    bytes
+}
+
+/// The error message of a failed parse, or "" when it unexpectedly succeeded.
+priv fn parse_err(argv: Vec<str>) -> str {
+    match parse_args(argv) {
+        .Ok(_) => "",
+        .Err(e) => e,
+    }
+}
+
+test "parse_args accepts every --help spelling and rejects trailing junk" {
+    match parse_args(["--help"]) { .Ok(.Help) => {}, _ => assert false }
+    match parse_args(["-h"]) { .Ok(.Help) => {}, _ => assert false }
+    match parse_args(["help"]) { .Ok(.Help) => {}, _ => assert false }
+    assert parse_err(["--help", "inspect"]).contains("--help takes no arguments")
+    assert parse_err(["help", "x"]).contains("--help takes no arguments")
+}
+
+test "parse_args rejects a missing or unknown subcommand" {
+    assert parse_err([]).contains("missing subcommand")
+    assert parse_err(["frobnicate"]).contains("unknown subcommand")
+    assert parse_err(["frobnicate"]).contains("frobnicate")
+    assert parse_err(["Inspect"]).contains("unknown subcommand")
+}
+
+test "parse_args parses inspect with defaults and with every flag" {
+    match parse_args(["inspect", "a.btr"]) {
+        .Ok(.Inspect { path, json, filter, limit, perfetto, ndjson, folded }) => {
+            assert path == "a.btr"
+            assert !json
+            assert filter == ""
+            assert limit == 15u64
+            assert perfetto is .None
+            assert ndjson is .None
+            assert folded is .None
+        },
+        _ => assert false,
+    }
+    match parse_args(["inspect", "a.btr", "--json", "--fn", "bench", "--limit", "3", "--perfetto", "p.json", "--ndjson", "n.ndjson", "--folded", "f.folded"]) {
+        .Ok(.Inspect { path, json, filter, limit, perfetto, ndjson, folded }) => {
+            assert path == "a.btr"
+            assert json
+            assert filter == "bench"
+            assert limit == 3u64
+            assert perfetto == .Some("p.json")
+            assert ndjson == .Some("n.ndjson")
+            assert folded == .Some("f.folded")
+        },
+        _ => assert false,
+    }
+    match parse_args(["inspect", "--json", "a.btr", "--limit=7"]) {
+        .Ok(.Inspect { path, json, limit, .. }) => {
+            assert path == "a.btr"
+            assert json
+            assert limit == 7u64
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_args parses watch like inspect" {
+    match parse_args(["watch", "live.btrm"]) {
+        .Ok(.Watch { path, json, filter, limit, perfetto, ndjson, folded }) => {
+            assert path == "live.btrm"
+            assert !json
+            assert filter == ""
+            assert limit == 15u64
+            assert perfetto is .None
+            assert ndjson is .None
+            assert folded is .None
+        },
+        _ => assert false,
+    }
+    match parse_args(["watch", "live.btrm", "--json", "--fn=hot", "--limit", "0", "--ndjson=out.ndjson"]) {
+        .Ok(.Watch { path, json, filter, limit, ndjson, .. }) => {
+            assert path == "live.btrm"
+            assert json
+            assert filter == "hot"
+            assert limit == 15u64
+            assert ndjson == .Some("out.ndjson")
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_args parses diff with two paths and its flags" {
+    match parse_args(["diff", "base.btr", "cand.btr"]) {
+        .Ok(.Diff { base, cand, json, filter, limit }) => {
+            assert base == "base.btr"
+            assert cand == "cand.btr"
+            assert !json
+            assert filter == ""
+            assert limit == 15u64
+        },
+        _ => assert false,
+    }
+    match parse_args(["diff", "base.btr", "--json", "cand.btr", "--fn", "hot", "--limit=2"]) {
+        .Ok(.Diff { base, cand, json, filter, limit }) => {
+            assert base == "base.btr"
+            assert cand == "cand.btr"
+            assert json
+            assert filter == "hot"
+            assert limit == 2u64
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_args parses export and requires an export path" {
+    match parse_args(["export", "a.btr", "--perfetto", "p.json"]) {
+        .Ok(.Export { path, filter, perfetto, ndjson, folded }) => {
+            assert path == "a.btr"
+            assert filter == ""
+            assert perfetto == .Some("p.json")
+            assert ndjson is .None
+            assert folded is .None
+        },
+        _ => assert false,
+    }
+    match parse_args(["export", "a.btr", "--fn", "x", "--perfetto=p.json", "--ndjson", "n.ndjson", "--folded=f.folded"]) {
+        .Ok(.Export { path, filter, perfetto, ndjson, folded }) => {
+            assert path == "a.btr"
+            assert filter == "x"
+            assert perfetto == .Some("p.json")
+            assert ndjson == .Some("n.ndjson")
+            assert folded == .Some("f.folded")
+        },
+        _ => assert false,
+    }
+    assert parse_err(["export", "a.btr"]).contains("at least one of --perfetto")
+    assert parse_err(["export", "a.btr", "--fn", "x"]).contains("at least one of --perfetto")
+}
+
+test "parse_args reports missing positionals and unexpected extra arguments" {
+    assert parse_err(["inspect"]).contains("missing PATH for inspect")
+    assert parse_err(["watch"]).contains("missing PATH for watch")
+    assert parse_err(["export", "--perfetto", "p.json"]).contains("missing PATH for export")
+    assert parse_err(["diff"]).contains("missing BASE for diff")
+    assert parse_err(["diff", "only.btr"]).contains("missing CANDIDATE for diff")
+    assert parse_err(["inspect", "a.btr", "extra.btr"]).contains("unexpected argument")
+    assert parse_err(["inspect", "a.btr", "extra.btr"]).contains("extra.btr")
+    assert parse_err(["diff", "a.btr", "b.btr", "c.btr"]).contains("unexpected argument")
+    assert parse_err(["export", "a.btr", "b.btr", "--perfetto", "p.json"]).contains("unexpected argument")
+    assert parse_err(["export", "a.btr", "--perfetto", "p.json", "b.btr"]).contains("unexpected argument")
+}
+
+test "parse_args reports missing flag values" {
+    assert parse_err(["inspect", "a.btr", "--fn"]).contains("missing value for --fn")
+    assert parse_err(["inspect", "--fn"]).contains("missing value for --fn")
+    assert parse_err(["inspect", "a.btr", "--fn", "--json"]).contains("missing value for --fn")
+    assert parse_err(["inspect", "a.btr", "--limit"]).contains("missing value for --limit")
+    assert parse_err(["watch", "a.btrm", "--limit", "--json"]).contains("missing value for --limit")
+    assert parse_err(["inspect", "a.btr", "--perfetto"]).contains("missing value for --perfetto")
+    assert parse_err(["export", "a.btr", "--ndjson"]).contains("missing value for --ndjson")
+    assert parse_err(["export", "a.btr", "--folded", "--fn", "x"]).contains("missing value for --folded")
+    assert parse_err(["diff", "a.btr", "b.btr", "--limit"]).contains("missing value for --limit")
+}
+
+test "parse_args rejects invalid --limit values" {
+    assert parse_err(["inspect", "a.btr", "--limit", "abc"]).contains("invalid --limit value")
+    assert parse_err(["inspect", "a.btr", "--limit", "abc"]).contains("abc")
+    assert parse_err(["inspect", "a.btr", "--limit=-1"]).contains("invalid --limit value")
+    assert parse_err(["inspect", "a.btr", "--limit="]).contains("invalid --limit value")
+    assert parse_err(["inspect", "a.btr", "--limit", "1.5"]).contains("invalid --limit value")
+    assert parse_err(["inspect", "a.btr", "--limit", "99999999999999999999999999"]).contains("invalid --limit value")
+    match parse_args(["inspect", "a.btr", "--limit", "1"]) {
+        .Ok(.Inspect { limit, .. }) => assert limit == 1u64,
+        _ => assert false,
+    }
+}
+
+test "parse_args rejects unknown flags and flags on the wrong subcommand" {
+    assert parse_err(["inspect", "a.btr", "--nope"]).contains("unknown flag")
+    assert parse_err(["inspect", "a.btr", "--nope"]).contains("--nope")
+    assert parse_err(["inspect", "a.btr", "-x"]).contains("unknown flag '-x'")
+    assert parse_err(["inspect", "a.btr", "--json=true"]).contains("unknown flag")
+    assert parse_err(["diff", "a.btr", "b.btr", "--perfetto", "p.json"]).contains("unknown flag '--perfetto' for diff")
+    assert parse_err(["diff", "a.btr", "b.btr", "--ndjson=n.ndjson"]).contains("unknown flag '--ndjson' for diff")
+    assert parse_err(["diff", "a.btr", "b.btr", "--folded", "f.folded"]).contains("unknown flag '--folded' for diff")
+    assert parse_err(["export", "a.btr", "--json", "--perfetto", "p.json"]).contains("unknown flag '--json' for export")
+    assert parse_err(["export", "a.btr", "--limit", "3", "--perfetto", "p.json"]).contains("unknown flag '--limit' for export")
+    assert parse_err(["export", "a.btr", "--limit=3", "--perfetto", "p.json"]).contains("unknown flag '--limit' for export")
+}
+
+test "parse_args rejects duplicate flags" {
+    assert parse_err(["inspect", "a.btr", "--json", "--json"]).contains("duplicate --json")
+    assert parse_err(["inspect", "a.btr", "--fn", "x", "--fn", "y"]).contains("duplicate --fn")
+    assert parse_err(["inspect", "a.btr", "--fn=x", "--fn=y"]).contains("duplicate --fn")
+    assert parse_err(["inspect", "a.btr", "--limit", "1", "--limit", "2"]).contains("duplicate --limit")
+    assert parse_err(["inspect", "a.btr", "--perfetto", "a.json", "--perfetto=b.json"]).contains("duplicate --perfetto")
+    assert parse_err(["export", "a.btr", "--ndjson", "a.ndjson", "--ndjson", "b.ndjson"]).contains("duplicate --ndjson")
+    assert parse_err(["watch", "a.btrm", "--folded", "a.f", "--folded", "b.f"]).contains("duplicate --folded")
+}
+
+test "parse_args honors the -- terminator and a bare '-' path" {
+    match parse_args(["inspect", "--", "-dash.btr"]) {
+        .Ok(.Inspect { path, .. }) => assert path == "-dash.btr",
+        _ => assert false,
+    }
+    match parse_args(["inspect", "--", "--json"]) {
+        .Ok(.Inspect { path, json, .. }) => {
+            assert path == "--json"
+            assert !json
+        },
+        _ => assert false,
+    }
+    match parse_args(["diff", "--", "a.btr", "b.btr"]) {
+        .Ok(.Diff { base, cand, .. }) => {
+            assert base == "a.btr"
+            assert cand == "b.btr"
+        },
+        _ => assert false,
+    }
+    assert parse_err(["inspect", "--", "a.btr", "extra"]).contains("unexpected argument")
+}
+
+test "inspect, watch, export, and diff run end-to-end on a tiny valid BTR1 capture" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("blood-trace-cli")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let path: str = std.path.join(dir, "tiny.btr")
+        std.sys.Fs.write(path, tiny_btr())?
+
+        assert run_cli(["--help"]) == 0u8
+        assert run_cli(["inspect", path.clone()]) == 0u8
+        assert run_cli(["inspect", path.clone(), "--json"]) == 0u8
+        assert run_cli(["inspect", path.clone(), "--fn", "nothing-matches", "--limit", "2"]) == 0u8
+        assert run_cli(["watch", path.clone()]) == 0u8
+        assert run_cli(["diff", path.clone(), path.clone()]) == 0u8
+        assert run_cli(["diff", path.clone(), path.clone(), "--json", "--fn", "x"]) == 0u8
+
+        let perfetto: str = std.path.join(dir, "out.json")
+        let ndjson: str = std.path.join(dir, "out.ndjson")
+        let folded: str = std.path.join(dir, "out.folded")
+        assert run_cli(["inspect", path.clone(), "--perfetto", perfetto.clone(), "--ndjson", ndjson.clone(), "--folded", folded.clone()]) == 0u8
+        assert std.sys.Fs.exists(perfetto)?
+        assert std.sys.Fs.exists(ndjson)?
+        assert std.sys.Fs.exists(folded)?
+
+        let exp_perfetto: str = std.path.join(dir, "exp.json")
+        assert run_cli(["export", path.clone(), "--perfetto", exp_perfetto.clone()]) == 0u8
+        assert std.sys.Fs.exists(exp_perfetto)?
+
+        let bad: str = std.path.join(dir, "bad.btr")
+        std.sys.Fs.write(bad, std.bytes.of_str("not a trace at all"))?
+        assert run_cli(["inspect", bad.clone()]) == 1u8
+        assert run_cli(["inspect", std.path.join(dir, "missing.btr")]) == 1u8
+        assert run_cli(["diff", path.clone(), bad.clone()]) == 1u8
+        assert run_cli(["export", path.clone()]) == 2u8
+        assert run_cli(["bogus"]) == 2u8
+        assert run_cli(["inspect"]) == 2u8
+    }
+}
