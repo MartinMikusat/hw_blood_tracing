@@ -273,3 +273,63 @@ test "inspect, watch, export, and diff run end-to-end on a tiny valid BTR1 captu
         assert run_cli(["inspect"]) == 2u8
     }
 }
+
+test "parse_args rejects empty paths and repeated export destinations" {
+    assert parse_err(["inspect", ""]).contains("empty input")
+    assert parse_err(["diff", "base", "--", ""]).contains("empty input")
+    assert parse_err(["inspect", "in", "--perfetto="]).contains("empty export")
+    assert parse_err(["watch", "in", "--ndjson", ""]).contains("empty export")
+    assert parse_err(["export", "in", "--folded="]).contains("empty export")
+    assert parse_err(["watch", "--perfetto=in", "in"]).contains("conflicting")
+    assert parse_err(["export", "in", "--folded", "out", "--ndjson=out"]).contains("conflicting")
+}
+
+test "all exporting commands reject aliases before publishing any output" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("blood-trace-alias")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        let path = std.path.join(dir, "tiny.btr")
+        let first = std.path.join(dir, "first.json")
+        let other = std.path.join(dir, "other")
+        let alias = std.path.join(dir, "alias")
+        std.sys.Fs.write(path, tiny_btr())?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(alias))?
+        for command in ["inspect", "watch", "export"] {
+            assert run_cli([command.clone(), path.clone(), "--perfetto", first.clone(), "--ndjson", alias.clone()]) == 1u8
+            assert run_cli([command.clone(), path.clone(), "--perfetto", first.clone(), "--folded", other.clone(), "--ndjson", "$dir/./other"]) == 1u8
+            assert !std.sys.Fs.exists(first)?
+            assert !std.sys.Fs.exists(other)?
+            assert std.sys.Fs.read(path)? == tiny_btr()
+            assert std.sys.Fs.read(alias)? == tiny_btr()
+        }
+        std.sys.Fs.write(other, std.bytes.of_str("keep"))?
+        let second = std.path.join(dir, "second")
+        std.sys.Fs.link_os(std.path.OsPath.from_str(other), std.path.OsPath.from_str(second))?
+        assert run_cli(["export", path.clone(), "--perfetto", other.clone(), "--folded", second.clone()]) == 1u8
+        assert std.sys.Fs.read(other)? == std.bytes.of_str("keep")
+        assert std.sys.Fs.read(second)? == std.bytes.of_str("keep")
+        if std.os.target() is .Linux | .MacOs {
+            let link = std.path.join(dir, "link")
+            std.sys.Fs.symlink("tiny.btr", link)?
+            assert run_cli(["inspect", path.clone(), "--folded", link.clone()]) == 1u8
+            assert std.sys.Fs.read_link(link)? == "tiny.btr"
+        }
+    }
+}
+
+test "exports keep owner-only permissions on creation and replacement" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("blood-trace-private")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dest = std.r#test.TempDir.join(td, "out.json")?
+        for text in ["first", "replacement"] {
+            assert write_export(dest, std.bytes.of_str(text)) is .Ok(())
+            assert std.sys.Fs.read_text(dest)? == text
+            if std.os.target() is .Linux | .MacOs {
+                let info = std.sys.Fs.stat(dest)?
+                assert info.mode & 0x003fu16 == 0u16
+            }
+        }
+    }
+}

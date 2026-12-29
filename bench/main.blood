@@ -3,7 +3,7 @@
 /// untimed, then times a fixed iteration count with `std.perf.now_ns()` and
 /// deltas `std.perf.heap_allocs()` around the timed loop. Run from the repo root:
 ///
-///     blood build --release --trace-instrument blood_tracing_bench.main -o target/tracing-bench
+///     (cd bench && blood build --release --trace-instrument blood_tracing_bench.main -o ../target/tracing-bench)
 ///     target/tracing-bench
 namespace blood_tracing_bench;
 
@@ -141,11 +141,6 @@ priv fn timed_span(site: std.perf.trace.Site, iters: u64) -> (u64, u64) {
     }
     let elapsed = std.perf.now_ns() - t0
     (elapsed, std.perf.heap_allocs() - a0)
-}
-
-/// Removes the scratch capture directory; a failure only leaves it behind.
-priv fn cleanup(path: str) needs { std.sys.Fs } {
-    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { e => { let _ = e; false } }
 }
 
 /// `.btrm` open+map latency over `OPEN_ITERS` fresh captures: (median ns, avg ns, allocs).
@@ -289,14 +284,9 @@ priv fn run(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
 
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
-        let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
-        let base = if tmp.is_empty() { "/tmp" } else { tmp }
-        let dir = "$base/blood-trace-bench-${std.os.current_pid()}"
-        let made: bool = try { std.sys.Fs.make_dir_all(dir)?; true } catch { e => { let _ = e; false } }
-        if !made { return 2 }
-        defer cleanup(dir)
-        run(dir)
+        let dir = std.r#test.TempDir.with_prefix("blood-trace-bench") catch { e => { let _ = e; return 2 } }
+        defer std.r#test.TempDir.close_quiet(move dir)
+        run(std.r#test.TempDir.path(dir))
         0
     }
 }
-

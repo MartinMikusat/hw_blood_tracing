@@ -203,6 +203,8 @@ pub fn parse_args(argv: Vec<str>) -> Result<CliCmd, str> {
             i += 1u64
         } else if !positional_only && word.starts_with("-") && word != "-" {
             return .Err("blood-trace: error: unknown flag '$word' for $name")
+        } else if word.is_empty() {
+            return .Err("blood-trace: error: empty input path for $name")
         } else if path is .None {
             path = .Some(word)
         } else if (sub is .Diff) && (cand is .None) {
@@ -217,6 +219,16 @@ pub fn parse_args(argv: Vec<str>) -> Result<CliCmd, str> {
             if sub is .Diff { return .Err("blood-trace: error: missing BASE for diff") }
             return .Err("blood-trace: error: missing PATH for $name")
         },
+    }
+    let seen: Vec<str> = []
+    for output in [perfetto.clone(), ndjson.clone(), folded.clone()] {
+        if output is .Some(dest) {
+            if dest.is_empty() { return .Err("blood-trace: error: empty export path") }
+            if dest == first_path || seen.contains(dest) {
+                return .Err("blood-trace: error: conflicting export path '$dest'")
+            }
+            seen.push(dest.clone())
+        }
     }
     match sub {
         .Inspect => .Ok(.Inspect { path: first_path, json, filter, limit, perfetto, ndjson, folded }),
@@ -257,6 +269,62 @@ priv fn err1(s: str) -> u8 needs { std.sys.Stdio } {
     1u8
 }
 
+// === Section: Export validation and publication (export) ===
+
+/// Existing files can have multiple names. New files can have multiple paths
+/// to the same parent directory, including through symbolic links.
+@derive(Eq)
+priv enum ExportIdentity {
+    Existing { id: std.sys.FileId },
+    Missing { parent: std.sys.FileId, leaf: str },
+}
+
+priv fn export_identity(path: str, allow_missing: bool) -> Result<ExportIdentity, str> needs { std.sys.Fs } {
+    let error = "blood-trace: error: cannot verify path '$path'"
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+        .Ok(st) => {
+            if !(st.kind is .File) { return .Err(error) }
+            let .Some(id) = st.file_id() else { return .Err(error) }
+            return .Ok(.Existing { id })
+        },
+        .Err(e) => {
+            if !allow_missing || !(e.kind is .NotFound) { return .Err(error) }
+        },
+    }
+    let .Ok(resolved) = (try std.sys.Fs.resolve(path)) else { return .Err(error) }
+    let flavor = std.path.host_flavor()
+    let .Ok(dir) = (try std.path.parent_in(flavor, resolved)) else { return .Err(error) }
+    let .Ok(name) = (try std.path.file_name_in(flavor, resolved)) else { return .Err(error) }
+    let .Ok(st) = (try std.sys.Fs.stat(dir)) else { return .Err(error) }
+    if !(st.kind is .Dir) { return .Err(error) }
+    let .Some(parent) = st.file_id() else { return .Err(error) }
+    // Conservatively protect new names on commonly case-insensitive volumes.
+    let leaf = if std.os.target() is .MacOs | .Windows { std.text.lower(name) } else { name }
+    .Ok(.Missing { parent, leaf })
+}
+
+priv fn check_exports(path: str, perfetto: Option<str>, ndjson: Option<str>, folded: Option<str>) -> Result<(), str> needs { std.sys.Fs } {
+    if perfetto is .None && ndjson is .None && folded is .None { return .Ok(()) }
+    let input = match export_identity(path, false) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let seen: Vec<ExportIdentity> = [input]
+    for output in [perfetto.clone(), ndjson.clone(), folded.clone()] {
+        if output is .Some(dest) {
+            let identity = match export_identity(dest, true) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            if seen.contains(identity) {
+                return .Err("blood-trace: error: conflicting export path '$dest'")
+            }
+            seen.push(identity)
+        }
+    }
+    .Ok(())
+}
+
 /// Writes one export file; the error message names the path that could not be written.
 priv fn write_export(path: str, bytes: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
     match (try std.sys.Fs.write(path, bytes)) {
@@ -266,7 +334,8 @@ priv fn write_export(path: str, bytes: Vec<u8>) -> Result<(), str> needs { std.s
 }
 
 /// Writes every requested export (Perfetto, folded, NDJSON, in that order) for `data`.
-priv fn write_exports(data: blood_tracing.TraceFileData, filter: str, perfetto: Option<str>, ndjson: Option<str>, folded: Option<str>) -> Result<(), str> needs { std.sys.Fs } {
+priv fn write_exports(path: str, data: blood_tracing.TraceFileData, filter: str, perfetto: Option<str>, ndjson: Option<str>, folded: Option<str>) -> Result<(), str> needs { std.sys.Fs } {
+    if check_exports(path, perfetto, ndjson, folded) is .Err(e) { return .Err(e) }
     if perfetto is .Some(pp) {
         let bytes = blood_tracing.render_trace_perfetto(data, filter)
         match write_export(pp, std.bytes.Bytes.into_vec(move bytes)) {
@@ -374,9 +443,11 @@ priv fn watch_capture(path: str, filter: str, json: bool) -> Result<blood_tracin
     }
 }
 
+// === Section: Command execution (run) ===
+
 /// Shared tail of `inspect` and `watch`: write exports, then the single-document summary.
-priv fn finish_inspect(data: blood_tracing.TraceFileData, json: bool, filter: str, limit: u64, perfetto: Option<str>, ndjson: Option<str>, folded: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    match write_exports(data, filter, perfetto, ndjson, folded) {
+priv fn finish_inspect(path: str, data: blood_tracing.TraceFileData, json: bool, filter: str, limit: u64, perfetto: Option<str>, ndjson: Option<str>, folded: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match write_exports(path, data, filter, perfetto, ndjson, folded) {
         .Ok(()) => {}
         .Err(e) => return err1(e),
     }
@@ -394,17 +465,19 @@ priv fn run_inspect(path: str, json: bool, filter: str, limit: u64, perfetto: Op
         .Ok(v) => v,
         .Err(e) => return err1("blood-trace: error: $e"),
     }
-    finish_inspect(data, json, filter, limit, perfetto, ndjson, folded)
+    finish_inspect(path, data, json, filter, limit, perfetto, ndjson, folded)
 }
 
 /// `watch PATH`: follow a live capture until its writer exits or crashes, then finish
 /// exactly like `inspect` on the final capture (exports plus stdout summary).
 priv fn run_watch(path: str, json: bool, filter: str, limit: u64, perfetto: Option<str>, ndjson: Option<str>, folded: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    // The writer may not have created the input yet. Validate destinations
+    // at publication, after watch_capture has finished its startup retries.
     let data = match watch_capture(path, filter, json) {
         .Ok(v) => v,
         .Err(e) => return err1("blood-trace: error: $e"),
     }
-    finish_inspect(data, json, filter, limit, perfetto, ndjson, folded)
+    finish_inspect(path, data, json, filter, limit, perfetto, ndjson, folded)
 }
 
 /// `diff BASE CANDIDATE`: print the compare report; exit `2u8` when it regressed.
@@ -434,7 +507,7 @@ priv fn run_export(path: str, filter: str, perfetto: Option<str>, ndjson: Option
         .Ok(v) => v,
         .Err(e) => return err1("blood-trace: error: $e"),
     }
-    match write_exports(data, filter, perfetto, ndjson, folded) {
+    match write_exports(path, data, filter, perfetto, ndjson, folded) {
         .Ok(()) => {}
         .Err(e) => return err1(e),
     }
@@ -468,6 +541,7 @@ pub fn run_cli(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
 /// Entry point: real argv (without the program name) under the full host.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
         run_cli(std.os.args())
     }
 }

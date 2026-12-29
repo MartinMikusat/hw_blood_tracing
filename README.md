@@ -39,6 +39,14 @@ target/blood-trace diff base.btr candidate.btr
 target/tracing-bench
 ```
 
+## Report and export behavior
+
+- `--fn` matches names by substring. A watchdog freeze also matches its active function. An inferred overlap matches either endpoint.
+- Filtered thread rows count matching records. Loss counters cover the whole thread or capture because the runtime cannot attribute lost records to individual functions.
+- `--limit` caps the rows in each report section. Summary totals and regression checks include all matching records. Timeline and folded exports ignore this limit.
+- Use a separate destination for each export. The CLI checks for conflicts with the input and other destinations before writing. Each file is replaced atomically.
+- Folded stacks encode `%`, `;`, line feed, and carriage return as `%25`, `%3B`, `%0A`, and `%0D`. Perfetto timestamps and durations preserve fractional microseconds.
+
 ## Measured Overhead (Apple M4 ARM64)
 
 | Path | Steady-State Cost | Hot-Path Heap Allocations |

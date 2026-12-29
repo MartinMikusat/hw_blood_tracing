@@ -43,27 +43,45 @@ priv fn trace_thread_summary_rec(mut summaries: Vec<TraceThreadSummary>, mut by_
     if rec.flags & TRACE_FLAG_HITCH != 0u8 { summaries[idx].hitch_count += 1u64 }
 }
 
-/// Per-thread rollup seeded from `SEC_THREADS` plus any record-only tids, sorted by
-/// descending span time, then descending record count, then ascending tid.
-priv fn trace_thread_summaries(data: TraceFileData) -> Vec<TraceThreadSummary> {
+// Keep capture text on one line and escape terminal control bytes.
+priv fn trace_tty_label(name: str) -> str {
+    let encoded = trace_js(name)
+    encoded[1u64..encoded.len() - 1u64].clone()
+}
+
+/// Keep thread-wide loss counters for matching tids. Include idle threads only
+/// when reporting the whole capture.
+priv fn trace_thread_summaries(data: TraceFileData, filter: str) -> Vec<TraceThreadSummary> {
     let summaries: Vec<TraceThreadSummary> = []
     let by_tid: Map<u64, u64> = Map.new()
-    for t in data.threads.view_of() {
-        match by_tid.lookup(t.tid) {
-            .Some(idx) => {
-                summaries[idx].suppressed = trace_add_sat(summaries[idx].suppressed, t.suppressed)
-                summaries[idx].overwritten = trace_add_sat(summaries[idx].overwritten, t.overwritten)
-                summaries[idx].incomplete = trace_add_sat(summaries[idx].incomplete, t.incomplete)
-                summaries[idx].shadow_overflows = trace_add_sat(summaries[idx].shadow_overflows, t.shadow_overflows)
-            }
-            .None => {
-                by_tid.insert(t.tid, summaries.len())
-                summaries.push(TraceThreadSummary { tid: t.tid, manual_records: 0u64, auto_records: 0u64, total_span_ns: 0u64, hitch_count: 0u64, suppressed: t.suppressed, overwritten: t.overwritten, incomplete: t.incomplete, shadow_overflows: t.shadow_overflows })
-            }
-        }
+    let sites: Map<u32, (str, str)> = Map.new()
+    let catalog: Map<u32, TraceAutoFn> = Map.new()
+    if filter != "" {
+        sites = trace_site_lookup(data)
+        catalog = trace_catalog_lookup(data)
     }
-    for r in data.manual_records.view_of() { trace_thread_summary_rec(mut summaries, mut by_tid, r, true) }
-    for r in data.auto_records.view_of() { trace_thread_summary_rec(mut summaries, mut by_tid, r, false) }
+    for r in data.manual_records.view_of() {
+        if filter != "" {
+            let (name, cat) = trace_record_name(sites, catalog, r)
+            if !trace_record_matches(sites, catalog, r, name, cat, filter) { continue }
+        }
+        trace_thread_summary_rec(mut summaries, mut by_tid, r, true)
+    }
+    for r in data.auto_records.view_of() {
+        if filter != "" {
+            let (name, file) = trace_record_name(sites, catalog, r)
+            if !trace_record_matches(sites, catalog, r, name, file, filter) { continue }
+        }
+        trace_thread_summary_rec(mut summaries, mut by_tid, r, false)
+    }
+    for t in data.threads.view_of() {
+        if filter != "" && by_tid.lookup(t.tid) is .None { continue }
+        let idx = trace_thread_summary_idx(mut summaries, mut by_tid, t.tid)
+        summaries[idx].suppressed = trace_add_sat(summaries[idx].suppressed, t.suppressed)
+        summaries[idx].overwritten = trace_add_sat(summaries[idx].overwritten, t.overwritten)
+        summaries[idx].incomplete = trace_add_sat(summaries[idx].incomplete, t.incomplete)
+        summaries[idx].shadow_overflows = trace_add_sat(summaries[idx].shadow_overflows, t.shadow_overflows)
+    }
     summaries.sort_by(|a: TraceThreadSummary, b: TraceThreadSummary| -> std.Ordering {
         if a.total_span_ns != b.total_span_ns { return b.total_span_ns.cmp(a.total_span_ns) }
         let ac = a.manual_records + a.auto_records
@@ -116,7 +134,7 @@ pub fn render_trace_tty(data: TraceFileData, filter: str = "", limit: u64 = 15u6
     }
     if data.header.flags & TRACE_HEADER_FLAG_CRASH != 0u32 { text.push(" crash=true") }
     if data.header.flags & TRACE_HEADER_FLAG_HITCH != 0u32 { text.push(" hitch_dump=true") }
-    let dropped = trace_dropped_frames(data.manual_records)
+    let dropped = trace_dropped_frames(data, filter)
     if dropped > 0u64 { text.push(" dropped_frames=${dropped}") }
     text.push("\n")
     if data.header.flags & TRACE_HEADER_FLAG_CATALOG_TRUNCATED != 0u32 {
@@ -128,7 +146,7 @@ pub fn render_trace_tty(data: TraceFileData, filter: str = "", limit: u64 = 15u6
     if loss_total > 0u64 {
         text.push("LOSS: suppressed=${data.loss.suppressed} overwritten=${data.loss.overwritten} incomplete=${data.loss.incomplete} shadow_overflows=${data.loss.shadow_overflows} dropped_sites=${data.loss.dropped_sites} total=$loss_total\n")
     }
-    let thread_summaries = trace_thread_summaries(data)
+    let thread_summaries = trace_thread_summaries(data, filter)
     if thread_summaries.len() > 1u64 {
         text.push("threads:\n")
         for i in 0..trace_cap(thread_summaries.len(), limit) {
@@ -149,30 +167,31 @@ pub fn render_trace_tty(data: TraceFileData, filter: str = "", limit: u64 = 15u6
         for i in 0..trace_cap(categories.len(), limit) {
             let c = categories[i]
             let label: str = if !c.is_auto && c.cat == "auto" && has_auto_cat { "manual:auto" } else { c.cat }
-            text.push("  ${label} self_ns=${c.self_ns} total_ns=${c.total_ns} count=${c.count}")
+            text.push("  ${trace_tty_label(label)} self_ns=${c.self_ns} total_ns=${c.total_ns} count=${c.count}")
             if c.hitch_count != 0u64 { text.push(" hitches=${c.hitch_count}") }
             text.push("\n")
         }
     }
     text.push("top spans (total_ns):\n")
     for i in 0..trace_cap(stats.len(), limit) {
-        text.push("  ${stats[i].name} count=${stats[i].count} total_ns=${stats[i].total_ns} self_ns=${stats[i].self_ns} max_ns=${stats[i].max_ns} min_ns=${stats[i].min_ns} p50_ns=${stats[i].p50_ns} p95_ns=${stats[i].p95_ns} p99_ns=${stats[i].p99_ns} hitches=${stats[i].hitch_count}\n")
+        text.push("  ${trace_tty_label(stats[i].name)} count=${stats[i].count} total_ns=${stats[i].total_ns} self_ns=${stats[i].self_ns} max_ns=${stats[i].max_ns} min_ns=${stats[i].min_ns} p50_ns=${stats[i].p50_ns} p95_ns=${stats[i].p95_ns} p99_ns=${stats[i].p99_ns} hitches=${stats[i].hitch_count}\n")
     }
     if !stats.is_empty() {
         let self_stats = trace_top_self(stats)
         text.push(if loss_total > 0u64 { "top self-time (self_ns, measured window):\n" } else { "top self-time (self_ns):\n" })
         for i in 0..trace_cap(self_stats.len(), limit) {
             let s = self_stats[i]
-            text.push("  ${s.name} self_ns=${s.self_ns} total_ns=${s.total_ns} count=${s.count}\n")
+            text.push("  ${trace_tty_label(s.name)} self_ns=${s.self_ns} total_ns=${s.total_ns} count=${s.count}\n")
         }
     }
     let freezes = trace_watchdog_freezes(data, filter)
     if !freezes.is_empty() {
         text.push("WATCHDOG FREEZES:\n")
-        for f in freezes.view_of() {
-            text.push("  ts_ns=${f.ts_ns} tid=${f.tid} stall_ns=${f.stall_ns} active=${f.active_name}")
+        for i in 0..trace_cap(freezes.len(), limit) {
+            let f = freezes[i]
+            text.push("  ts_ns=${f.ts_ns} tid=${f.tid} stall_ns=${f.stall_ns} active=${trace_tty_label(f.active_name)}")
             if f.active_auto && f.active_source != "" {
-                text.push(" (${f.active_source}:${f.active_line})")
+                text.push(" (${trace_tty_label(f.active_source)}:${f.active_line})")
             }
             text.push(" in_flight_ns=${f.in_flight_ns}\n")
         }
@@ -183,11 +202,11 @@ pub fn render_trace_tty(data: TraceFileData, filter: str = "", limit: u64 = 15u6
     if hitches.len() > 0u64 {
         text.push("hitches:\n")
         for i in 0..trace_cap(hitches.len(), limit) {
-            text.push("  ${hitches[i].name} tid=${hitches[i].tid} start_ns=${hitches[i].start_ns} dur_ns=${hitches[i].dur_ns} depth=${hitches[i].depth}")
+            text.push("  ${trace_tty_label(hitches[i].name)} tid=${hitches[i].tid} start_ns=${hitches[i].start_ns} dur_ns=${hitches[i].dur_ns} depth=${hitches[i].depth}")
             for j in 0..hitches[i].culprits.len() {
                 text.push(if j == 0u64 { " culprits: " } else { ", " })
                 let ns = hitches[i].culprits[j].overlap_ns
-                text.push("${hitches[i].culprits[j].name} (")
+                text.push("${trace_tty_label(hitches[i].culprits[j].name)} (")
                 if ns < 100_000u64 {
                     text.push("${ns}ns)")
                 } else {
@@ -202,7 +221,7 @@ pub fn render_trace_tty(data: TraceFileData, filter: str = "", limit: u64 = 15u6
         text.push("flow latencies (start -> end):\n")
         for i in 0..trace_cap(flow_stats.len(), limit) {
             let f = flow_stats[i]
-            text.push("  ${f.name} count=${f.count} closed=${f.closed} open=${f.open} p50_ns=${f.p50_ns} p95_ns=${f.p95_ns} p99_ns=${f.p99_ns} max_ns=${f.max_ns}\n")
+            text.push("  ${trace_tty_label(f.name)} count=${f.count} closed=${f.closed} open=${f.open} p50_ns=${f.p50_ns} p95_ns=${f.p95_ns} p99_ns=${f.p99_ns} max_ns=${f.max_ns}\n")
         }
     }
     text
@@ -221,7 +240,7 @@ pub fn render_trace_json(data: TraceFileData, filter: str = "", limit: u64 = 15u
     let hitches = trace_hitches(data, filter, limit)
     let hitch_summary = trace_hitch_summary(data, filter)
     let flows = trace_flows(data)
-    let overlaps = trace_overlaps(data)
+    let overlaps: Vec<TraceOverlap> = if stats.is_empty() { [] } else { trace_overlaps(data, filter) }
     let out = std.bytes.Bytes.new()
     out.push_str("{\"schema_version\":1,\"header\":{\"pid\":")
     out.push_u64(data.header.pid)
@@ -266,7 +285,7 @@ pub fn render_trace_json(data: TraceFileData, filter: str = "", limit: u64 = 15u
     out.push_str(",\"total\":")
     out.push_u64(trace_loss_total(data.loss))
     out.push_str("},\"dropped_frames\":")
-    out.push_u64(trace_dropped_frames(data.manual_records))
+    out.push_u64(trace_dropped_frames(data, filter))
     out.push_str(",\"top_spans\":[")
     trace_json_sites(mut out, stats, limit)
     out.push_str("],\"top_self\":[")
@@ -283,7 +302,7 @@ pub fn render_trace_json(data: TraceFileData, filter: str = "", limit: u64 = 15u
     }
     out.push_str("],\"watchdog_freezes\":[")
     let freezes = trace_watchdog_freezes(data, filter)
-    for i in 0..freezes.len() {
+    for i in 0..trace_cap(freezes.len(), limit) {
         if i > 0u64 { out.push_byte(',') }
         let f = freezes[i]
         out.push_str("{\"ts_ns\":${f.ts_ns},\"tid\":${f.tid},\"stall_ns\":${f.stall_ns},\"in_flight_ns\":${f.in_flight_ns},\"active_name\":${trace_js(f.active_name)},\"active_source\":${trace_js(f.active_source)},\"active_line\":${f.active_line},\"active_auto\":${f.active_auto}}")
@@ -291,8 +310,12 @@ pub fn render_trace_json(data: TraceFileData, filter: str = "", limit: u64 = 15u
     out.push_str("],\"hitch_summary\":")
     trace_hitch_summary_push(mut out, hitch_summary)
     out.push_str(",\"explicit_flows\":[")
-    for i in 0..trace_cap(flows.len(), limit) {
-        if i > 0u64 { out.push_byte(',') }
+    let emitted_flows = 0u64
+    for i in 0..flows.len() {
+        if limit > 0u64 && emitted_flows >= limit { break }
+        if !trace_name_matches(flows[i].name, filter) { continue }
+        if emitted_flows > 0u64 { out.push_byte(',') }
+        emitted_flows += 1u64
         let end_json: str = match flows[i].end_ns { .Some(v) => "$v", .None => "null" }
         out.push_str("{\"flow_id\":${flows[i].flow_id},\"name\":${trace_js(flows[i].name)},\"steps\":${flows[i].steps},\"start_ns\":${flows[i].start_ns},\"end_ns\":$end_json,\"closed\":${flows[i].closed}}")
     }
@@ -308,7 +331,7 @@ pub fn render_trace_json(data: TraceFileData, filter: str = "", limit: u64 = 15u
         if i > 0u64 { out.push_byte(',') }
         out.push_str("{\"a\":${trace_js(overlaps[i].a)},\"b\":${trace_js(overlaps[i].b)},\"tid\":${overlaps[i].tid},\"overlap_ns\":${overlaps[i].overlap_ns}}")
     }
-    let thread_summaries = trace_thread_summaries(data)
+    let thread_summaries = trace_thread_summaries(data, filter)
     out.push_str("],\"threads\":[")
     for i in 0..trace_cap(thread_summaries.len(), limit) {
         if i > 0u64 { out.push_byte(',') }
@@ -342,6 +365,15 @@ pub fn render_trace_ndjson(data: TraceFileData, filter: str = "") -> std.bytes.B
     trace_events(data, filter, false)
 }
 
+// Chrome trace timestamps are decimal microseconds. Split first to preserve
+// nanoseconds without rounding large monotonic clock readings through f64.
+priv fn trace_us(ns: u64) -> str {
+    let whole = ns / 1000u64
+    let part = ns % 1000u64
+    if part == 0u64 { return "$whole" }
+    "$whole.${part / 100u64}${part / 10u64 % 10u64}${part % 10u64}"
+}
+
 priv fn trace_events(data: TraceFileData, filter: str, perfetto: bool) -> std.bytes.Bytes {
     let sites = trace_site_lookup(data)
     let catalog = trace_catalog_lookup(data)
@@ -360,7 +392,7 @@ priv fn trace_events(data: TraceFileData, filter: str, perfetto: bool) -> std.by
     let emitted = false
     for rec in all.view_of() {
         let (name, cat_or_file) = trace_record_name(sites, catalog, rec)
-        if !trace_name_matches(name, filter) { continue }
+        if !trace_record_matches(sites, catalog, rec, name, cat_or_file, filter) { continue }
         let ph = if rec.kind == TRACE_REC_INSTANT {
             "i"
         } else if rec.kind == TRACE_REC_FLOW_START {
@@ -393,9 +425,9 @@ priv fn trace_events(data: TraceFileData, filter: str, perfetto: bool) -> std.by
         if perfetto {
             if emitted { out.push_byte(',') }
             emitted = true
-            out.push_str("{\"ph\":\"$ph\",\"name\":${trace_js(name)},\"cat\":${trace_js(cat)},\"pid\":${data.header.pid},\"tid\":${rec.tid},\"ts\":${rec.start_ns / 1000u64}")
+            out.push_str("{\"ph\":\"$ph\",\"name\":${trace_js(name)},\"cat\":${trace_js(cat)},\"pid\":${data.header.pid},\"tid\":${rec.tid},\"ts\":${trace_us(rec.start_ns)}")
             if ph == "X" {
-                out.push_str(",\"dur\":${rec.dur_ns / 1000u64}")
+                out.push_str(",\"dur\":${trace_us(rec.dur_ns)}")
             } else if ph == "i" {
                 out.push_str(",\"s\":\"t\"")
             } else if ph == "s" || ph == "t" || ph == "f" {
@@ -418,7 +450,7 @@ priv fn trace_events(data: TraceFileData, filter: str, perfetto: bool) -> std.by
 }
 
 priv fn trace_folded_frame(name: str) -> str {
-    name.replace(";", "_").replace("\n", "_").replace("\r", "_")
+    name.replace("%", "%25").replace(";", "%3B").replace("\n", "%0A").replace("\r", "%0D")
 }
 
 priv fn trace_folded_add(mut totals: Map<str, u64>, move stack: str, ns: u64) {
@@ -559,13 +591,13 @@ pub fn render_trace_compare_tty(report: TraceCompareReport, limit: u64 = 15u64) 
         let delta_s = trace_signed_i64(row.delta_total_ns)
         let base_p95_s = "${row.base_p95_ns}"
         let cand_p95_s = "${row.cand_p95_ns}"
-        text.push("  ${trace_pad_right(row.name, 24)} ${trace_pad_left(base_total_s, 12)} ${trace_pad_left(cand_total_s, 12)} ${trace_pad_left(delta_s, 12)} ${trace_pad_left(base_p95_s, 12)} ${trace_pad_left(cand_p95_s, 12)} ${row.base_hitches} -> ${row.cand_hitches}\n")
+        text.push("  ${trace_pad_right(trace_tty_label(row.name), 24)} ${trace_pad_left(base_total_s, 12)} ${trace_pad_left(cand_total_s, 12)} ${trace_pad_left(delta_s, 12)} ${trace_pad_left(base_p95_s, 12)} ${trace_pad_left(cand_p95_s, 12)} ${row.base_hitches} -> ${row.cand_hitches}\n")
     }
     if !report.flow_rows.is_empty() {
         text.push("flow latencies (p95):\n")
         text.push("  ${trace_pad_right("name", 24)} ${trace_pad_left("base_p95", 12)} ${trace_pad_left("cand_p95", 12)} ${trace_pad_left("delta_p95", 12)} ${trace_pad_left("base_max", 12)} ${trace_pad_left("cand_max", 12)} closed (base -> cand)\n")
         for row in report.flow_rows.view_of()[0..trace_cap(report.flow_rows.len(), limit)] {
-            text.push("  ${trace_pad_right(row.name, 24)} ${trace_pad_left("${row.base_p95_ns}", 12)} ${trace_pad_left("${row.cand_p95_ns}", 12)} ${trace_pad_left(trace_signed_i64(row.delta_p95_ns), 12)}")
+            text.push("  ${trace_pad_right(trace_tty_label(row.name), 24)} ${trace_pad_left("${row.base_p95_ns}", 12)} ${trace_pad_left("${row.cand_p95_ns}", 12)} ${trace_pad_left(trace_signed_i64(row.delta_p95_ns), 12)}")
             text.push(" ${trace_pad_left("${row.base_max_ns}", 12)} ${trace_pad_left("${row.cand_max_ns}", 12)} ${row.base_closed} -> ${row.cand_closed}\n")
         }
     }

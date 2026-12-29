@@ -101,6 +101,64 @@ priv fn trace_t_mapped() -> Vec<u8> {
     b
 }
 
+test "trace: BTR1 rejects zero manual IDs and unpublished sequences but permits zero auto offsets" {
+    let data = trace_t_build(0u8)
+    let site = 120u64
+    let manual = 342u64
+    let auto = manual + 7u64 * 64u64 + 32u64
+    data.put_u32_le(auto + 24u64, 0u32)
+    assert decode_trace_file(data) is Result.Ok
+    data.put_u64_le(auto, 0u64)
+    assert decode_trace_file(data) is .Err(.BadSection { kind: TRACE_SEC_AUTO_RECORDS, .. })
+    data.put_u64_le(auto, 8u64)
+    data.put_u64_le(manual, 0u64)
+    assert decode_trace_file(data) is .Err(.BadSection { kind: TRACE_SEC_MANUAL_RECORDS, .. })
+    data.put_u64_le(manual, 1u64)
+    data.put_u32_le(manual + 24u64, 0u32)
+    assert decode_trace_file(data) is .Err(.BadSection { kind: TRACE_SEC_MANUAL_RECORDS, .. })
+    data.put_u32_le(manual + 24u64, 7u32)
+    data.put_u32_le(site, 0u32)
+    assert decode_trace_file(data) is .Err(.BadSection { kind: TRACE_SEC_MANUAL_SITES, .. })
+}
+
+test "trace: BTR1 matches retained counts by ring even with reused tids and reordered sections" {
+    let good = trace_t_build(0u8)
+    let header = good.slice(0u64, 96u64)
+    header.put_u32_le(80u64, 3u32)
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(header.view_of())
+    let manual = good.view_of()[310u64..790u64]
+    buf.push_bytes(manual)
+    trace_t_section(mut buf, 99u32, [1u8])
+    buf.push_bytes(manual)
+    assert decode_trace_file(std.bytes.Bytes.into_vec(move buf)) is Result.Ok
+
+    header.put_u32_le(80u64, 4u32)
+    let full = std.bytes.Bytes.new()
+    full.push_bytes(header.view_of())
+    full.push_bytes(manual)
+    trace_t_section(mut full, 99u32, [1u8])
+    full.push_bytes(manual)
+    let threads: Vec<u8> = Vec.filled(136u64, 0u8)
+    threads.put_u32_le(0u64, 2u32)
+    for i in 0..2u64 {
+        threads.put_u64_le(8u64 + i * 64u64, 111u64)
+        threads.put_u64_le(24u64 + i * 64u64, 7u64)
+    }
+    let entries = full.len() + 24u64
+    trace_t_section(mut full, TRACE_SEC_THREADS, threads)
+    let data = std.bytes.Bytes.into_vec(move full)
+    assert decode_trace_file(data) is Result.Ok
+    data.put_u64_le(entries, 222u64)
+    assert decode_trace_file(data) is .Err(.BadSection { kind: TRACE_SEC_THREADS, .. })
+    data.put_u64_le(entries, 111u64)
+    data.put_u64_le(entries + 24u64, 1u64)
+    assert decode_trace_file(data) is .Err(.BadSection { kind: TRACE_SEC_THREADS, .. })
+    data.put_u64_le(entries + 24u64, 0u64)
+    data.put_u64_le(entries + 16u64, std.u64.MAX)
+    assert decode_trace_file(data) is .Err(.BadSection { kind: TRACE_SEC_THREADS, .. })
+}
+
 test "trace: mapped rings recover committed spans and account for stale and newer slots" {
     let .Ok(d) = decode_trace_file(trace_t_mapped()) else { assert false; return }
     assert d.header.pid == 4242u64 && d.header.text_load_addr == 1_048_576u64
@@ -594,13 +652,36 @@ priv fn trace_t_nested_capture(tid: u64, scale: u64) -> TraceFileData {
     move data
 }
 
+test "trace: later siblings do not hide an earlier leaf's surviving ancestor" {
+    let data = trace_t_nested_capture(42u64, 1u64)
+    // The leaf's immediate caller is missing. All later calls are siblings of that caller.
+    let root = trace_t_span(1u32, 42u64, 0u64, 1000u64, true)
+    root.seq = 67u64
+    data.auto_records.truncate(1u64)
+    for i in 0u64..65u64 {
+        let sibling = trace_t_span(2u32, 42u64, 800u64 + i, 1u64, true)
+        sibling.seq = 2u64 + i
+        sibling.depth = 1u16
+        data.auto_records.push(sibling)
+    }
+    data.auto_records.push(root)
+    let stats = trace_aggregate(data, "main")
+    assert stats.len() == 1u64 && stats[0].self_ns == 335u64
+}
+
+test "trace: a large auto depth gap preserves the nearest recorded ancestor" {
+    let data = trace_t_nested_capture(42u64, 10u64)
+    data.auto_records[0].depth = 65535u16
+    assert ((try render_trace_folded(data, "mid").to_str()).ok() ?? "") == "42;main;mid 1\n42;main;mid;leaf 6\n"
+}
+
 test "trace: folded auto stacks partition wall time and match ancestors" {
     let data = trace_t_nested_capture(42u64, 10u64)
     // The three exclusive weights exhaust the root's 10 us.
     assert ((try render_trace_folded(data, "").to_str()).ok() ?? "") == "42;main 3\n42;main;mid 1\n42;main;mid;leaf 6\n"
     assert ((try render_trace_folded(data, "mid").to_str()).ok() ?? "") == "42;main;mid 1\n42;main;mid;leaf 6\n"
     data.auto_catalog[1].name = "mid;line\nbreak\r / alias"
-    assert ((try render_trace_folded(data, "mid;").to_str()).ok() ?? "") == "42;main;mid_line_break_ / alias 1\n42;main;mid_line_break_ / alias;leaf 6\n"
+    assert ((try render_trace_folded(data, "mid;").to_str()).ok() ?? "") == "42;main;mid%3Bline%0Abreak%0D / alias 1\n42;main;mid%3Bline%0Abreak%0D / alias;leaf 6\n"
 }
 
 test "trace: exclusive time subtracts direct children before filtering" {
@@ -696,6 +777,54 @@ test "trace: NDJSON watchdog locations distinguish manual and auto frames" {
     let rows = ((try render_trace_ndjson(data, "watchdog.freeze").to_str()).ok() ?? "")
     assert rows.contains("\"file\":\"\",\"line\":0,\"active_name\":\"frame\"}\n")
     assert rows.contains("\"file\":\"draw.blood\",\"line\":17,\"active_name\":\"draw\"}\n")
+}
+
+test "trace: reports limit freezes and exports match the active frame" {
+    let data = trace_t_hitch_data()
+    data.manual_sites.push(TraceSite { site_id: 12u32, name: "watchdog.freeze", cat: "watchdog" })
+    data.auto_catalog.push(TraceAutoFn { fn_rel: 11u32, name: "draw", file: "draw.blood", line: 17u32 })
+    data.manual_records = [
+        trace_t_freeze(1000u64, 11u64),
+        trace_t_freeze(2000u64, TRACE_WATCHDOG_AUTO_BIT | 11u64),
+    ]
+    let tty = render_trace_tty(data, "", 1u64)
+    assert tty.contains("ts_ns=1000 ") && !tty.contains("ts_ns=2000 ")
+    let json = render_trace_json(data, "", 1u64)
+    assert json.contains("\"ts_ns\":1000") && !json.contains("\"ts_ns\":2000")
+    assert render_trace_json(data, "", 0u64).contains("\"ts_ns\":2000")
+    let filtered = render_trace_json(data, "draw", 1u64)
+    assert filtered.contains("\"watchdog_freezes\":[{\"ts_ns\":2000")
+    assert filtered.contains("\"threads\":[{\"tid\":111,\"manual_records\":1,\"auto_records\":0,\"total_span_ns\":0,\"hitch_count\":1")
+    let rows = (try render_trace_ndjson(data, "draw").to_str()).ok() ?? ""
+    assert rows.contains("\"active_name\":\"draw\"") && !rows.contains("\"active_name\":\"frame\"")
+    let events = (try render_trace_perfetto(data, "frame").to_str()).ok() ?? ""
+    assert events.contains("\"active_name\":\"frame\"") && !events.contains("\"active_name\":\"draw\"")
+}
+
+test "trace: reports filter flows and overlaps before limiting and count only matching records" {
+    let data = trace_t_hitch_data()
+    data.manual_sites.push(TraceSite { site_id: 13u32, name: "load", cat: "io" })
+    data.auto_catalog.push(TraceAutoFn { fn_rel: 14u32, name: "read", file: "io.blood", line: 1u32 })
+    data.manual_records = [
+        trace_t_flow(1u64, 11u32, TRACE_REC_FLOW_START, 10u64),
+        trace_t_flow(2u64, 13u32, TRACE_REC_FLOW_START, 20u64),
+        trace_t_drop(1u64, 111u64, 100u64),
+        trace_t_span(11u32, 111u64, 200u64, 50u64, false),
+        trace_t_span(13u32, 111u64, 300u64, 100u64, false),
+    ]
+    data.auto_records = [trace_t_span(14u32, 111u64, 350u64, 20u64, true)]
+    let json = render_trace_json(data, "load", 1u64)
+    assert json.contains("\"explicit_flows\":[{\"flow_id\":2,\"name\":\"load\"")
+    assert json.contains("\"inferred_overlaps\":[{\"a\":\"frame\",\"b\":\"load\"")
+    assert json.contains("\"dropped_frames\":0")
+    assert json.contains("\"threads\":[{\"tid\":111,\"manual_records\":1,\"auto_records\":0,\"total_span_ns\":100")
+    let tty = render_trace_tty(data, "load")
+    assert tty.contains("tid=111 manual=1 auto=0 total_ns=100") && !tty.contains("dropped_frames=")
+    assert render_trace_tty(data, "frame").contains("dropped_frames=1")
+    let auto_report = render_trace_json(data, "read")
+    assert auto_report.contains("\"threads\":[{\"tid\":111,\"manual_records\":0,\"auto_records\":1,\"total_span_ns\":20")
+    assert auto_report.contains("\"explicit_flows\":[]")
+    assert render_trace_json(data, "absent").contains("\"inferred_overlaps\":[],\"threads\":[]")
 }
 
 test "trace: NDJSON export is sorted, uniform-schema, escaped, and filterable" {
@@ -973,11 +1102,12 @@ test "trace: regression detection precedes display limits" {
     assert render_trace_compare_tty(report, 1u64).contains("showing 1 of 3 sites")
 }
 
-test "trace: Perfetto emits integer microseconds and binds flow ends" {
+test "trace: Perfetto preserves fractional microseconds and binds flow ends" {
     let .Ok(data) = decode_trace_file(trace_t_build(0u8)) else { assert false; return }
     let text = (try render_trace_perfetto(data).to_str()).ok() ?? ""
     assert (try std.json.decode<std.json.Value>(text)) is .Ok(_)
     assert text.contains("\"ph\":\"X\"") && text.contains("\"ts\":1,\"dur\":5,")
+    assert text.contains("\"ts\":1.500,\"dur\":2.500,")
     assert text.contains("\"ph\":\"i\"") && text.contains("\"s\":\"t\"")
     assert text.contains("\"ph\":\"C\"") && text.contains("\"value\":42")
     assert text.contains("\"ph\":\"s\"") && text.contains("\"ph\":\"t\"")
@@ -993,4 +1123,88 @@ test "trace: invalid UTF-8 in a snapshot site returns the wire offset" {
         .Err(.BadUtf8 { offset }) => assert offset == 128u64
         _ => assert false
     }
+}
+
+test "trace: filters apply to dropped regressions and active watchdog names" {
+    let base = trace_t_hitch_data()
+    let data = trace_t_hitch_data()
+    data.manual_sites.push(TraceSite { site_id: 12u32, name: "watchdog.freeze", cat: "watchdog" })
+    let drop = trace_t_span(11u32, 111u64, 10u64, 10u64, false)
+    drop.flags = TRACE_FLAG_DROPPED
+    data.manual_records.push(drop)
+    assert !trace_compare(base, data, "layout").regressed
+    assert trace_compare(base, data, "frame").regressed
+    data.manual_records.push(trace_t_freeze(20u64, 11u64))
+    assert trace_hitch_summary(data, "frame").criticals == 1u64
+    assert trace_compare(base, data, "frame").cand_hitch_total == 1u64
+}
+
+test "trace: a new capture in the same process resets the watch cursor" {
+    let data = trace_t_hitch_data()
+    data.manual_records.push(trace_t_hitch_rec(100u64, 20u64, 10u64))
+    let (state, _) = trace_watch_step(TraceWatchState {}, data)
+    data.header.anchor_mono_ns += 1u64
+    let (next, message) = trace_watch_step(state, data)
+    assert (message ?? "").starts_with("watching")
+    let (_, quiet) = trace_watch_step(next, data)
+    assert quiet is .None
+}
+
+test "trace: TTY reports cannot insert lines and folded delimiters stay distinct" {
+    let data = trace_t_hitch_data()
+    data.manual_sites[0].name = "work\nLOSS: fake"
+    let (state, _) = trace_watch_step(TraceWatchState {}, data)
+    data.manual_records.push(trace_t_hitch_rec(1u64, 2000u64, 10u64))
+    let (_, message) = trace_watch_step(state, data)
+    assert !(message ?? "").contains("\n")
+    assert !render_trace_tty(data).contains("\nLOSS: fake")
+    assert !render_trace_compare_tty(trace_compare(data, data)).contains("\nLOSS: fake")
+    assert trace_folded_frame("a;b") != trace_folded_frame("a_b")
+    assert trace_folded_frame("a;b") != trace_folded_frame("a%3Bb")
+}
+
+test "trace: hitch windows expire before saturation and culprit identity includes the ring" {
+    let data = trace_t_hitch_data()
+    data.manual_sites.push(TraceSite { site_id: 12u32, name: "watchdog.freeze", cat: "watchdog" })
+    let a = trace_t_freeze(1u64, 11u64)
+    a.arg0 = 1u64 << 63u64
+    let b = trace_t_freeze(1_000_000_001u64, 11u64)
+    b.arg0 = a.arg0 + 1u64
+    data.manual_records = [a, b]
+    assert trace_hitch_summary(data).peak_ratio_ns_per_s == data.manual_records[1].arg0
+    let other = trace_t_span(13u32, 111u64, 1u64, 10u64, false)
+    other.ring_idx = 2u64
+    data.manual_records = [trace_t_hitch_rec(1u64, 20u64, 10u64), other]
+    assert trace_hitches(data)[0].culprits.len() == 1u64
+}
+
+test "trace: aliases beyond the third still distinguish functions and match filters" {
+    let data = trace_t_hitch_data()
+    for id in 1u32..3u32 {
+        for name in ["a", "b", "c", "extra$id"] {
+            data.auto_catalog.push(TraceAutoFn { fn_rel: id, line: 1u32, name: name.clone(), file: "lib" })
+        }
+        data.auto_records.push(trace_t_span(id, 1u64, 1u64, 10u64, true))
+    }
+    assert trace_aggregate(data).len() == 2u64
+    assert trace_aggregate(data, "extra2").len() == 1u64
+}
+
+test "trace: out-of-order auto records use the same parent chain as decoded rings" {
+    let data = trace_t_nested_capture(42u64, 10u64)
+    let expected = render_trace_folded(data)
+    let shuffled: Vec<TraceRecord> = [data.auto_records[1].clone(), data.auto_records[2].clone(), data.auto_records[0].clone()]
+    data.auto_records = move shuffled
+    assert std.bytes.eq(expected.view_of(), render_trace_folded(data).view_of())
+}
+
+test "trace: comparison uses the full hitch summary even for non-span markers" {
+    let base = trace_t_hitch_data()
+    let data = trace_t_hitch_data()
+    let marker = trace_t_flow(1u64, 11u32, TRACE_REC_FLOW_END, 10u64)
+    marker.flags = TRACE_FLAG_HITCH
+    data.manual_records.push(marker)
+    let report = trace_compare(base, data)
+    assert report.cand_hitch_total == 1u64 && report.cand_hitch_total == report.cand_hitches.warnings
+    assert report.regressed
 }

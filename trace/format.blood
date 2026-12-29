@@ -261,6 +261,19 @@ priv fn trace_data(data: [u8], section_count: u32) -> TraceFileData {
     }
 }
 
+// Each runtime ring has its own section. Match nonempty rings as a multiset:
+// tids can recur, sections can move, and empty rings may be omitted.
+priv fn btr1_match_rings(threads: [TraceThreadInfo], mut rings: Map<(u64, u64), u64>, is_auto: bool) -> bool {
+    for t in threads {
+        let count = if is_auto { t.auto_records } else { t.manual_records }
+        if count == 0u64 { continue }
+        let key = (t.tid, count)
+        let .Some(n) = rings.remove(key) else { return false }
+        if n > 1u64 { rings.insert(key, n - 1u64) }
+    }
+    rings.len() == 0u64
+}
+
 /// Decodes a BTR1 snapshot or a BTRM mapped capture from a stable byte buffer.
 pub fn decode_trace_file(raw: Vec<u8>) -> Result<TraceFileData, TraceDecodeError> {
     let data = raw.view_of()
@@ -274,6 +287,9 @@ pub fn decode_trace_file(raw: Vec<u8>) -> Result<TraceFileData, TraceDecodeError
     if header_bytes != TRACE_HEADER_BYTES { return .Err(.BadHeaderBytes { header_bytes }) }
     let section_count: u32 = match trace_u32(data, 80u64, data.len()) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let out = trace_data(data, section_count)
+    let threads_off: u64 = 0u64
+    let manual_rings: Map<(u64, u64), u64> = Map.new()
+    let auto_rings: Map<(u64, u64), u64> = Map.new()
     let next_ring_idx: u64 = 0u64
     let off: u64 = 96u64
     for _si in 0..section_count.to_u64() {
@@ -296,6 +312,7 @@ pub fn decode_trace_file(raw: Vec<u8>) -> Result<TraceFileData, TraceDecodeError
             for _i in 0..count.to_u64() {
                 match trace_need(pend, c, 8u64, "site entry") { .Err(e) => return .Err(e), .Ok(()) => {} }
                 let site_id: u32 = match trace_u32(data, c, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                if site_id == 0u32 { return .Err(.BadSection { kind, offset: off }) }
                 let nl: u64 = match trace_u16(data, c + 4u64, pend) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
                 let cl: u64 = match trace_u16(data, c + 6u64, pend) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
                 let name: str = match trace_str(data, c + 8u64, nl, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -307,6 +324,7 @@ pub fn decode_trace_file(raw: Vec<u8>) -> Result<TraceFileData, TraceDecodeError
         } else if kind == TRACE_SEC_AUTO_CATALOG {
             match trace_catalog_into(data, cur, pend, off, false, mut out) { .Err(e) => return .Err(e), .Ok(()) => {} }
         } else if kind == TRACE_SEC_THREADS {
+            threads_off = off
             if payload < 8u64 { return .Err(.BadSection { kind, offset: off }) }
             match trace_need(pend, cur, 8u64, "threads") { .Err(e) => return .Err(e), .Ok(()) => {} }
             let count: u32 = match trace_u32(data, cur, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
@@ -334,10 +352,23 @@ pub fn decode_trace_file(raw: Vec<u8>) -> Result<TraceFileData, TraceDecodeError
             let is_auto: bool = kind == TRACE_SEC_AUTO_RECORDS
             let stride: u64 = if is_auto { 32u64 } else { 64u64 }
             if rcount > (payload - 16u64) / stride { return .Err(.CountOverflow { what: "records", count: rcount }) }
+            if rcount != 0u64 {
+                let key = (tid, rcount)
+                if is_auto {
+                    let n = auto_rings.lookup(key) ?? 0u64
+                    auto_rings.insert(key, n + 1u64)
+                } else {
+                    let n = manual_rings.lookup(key) ?? 0u64
+                    manual_rings.insert(key, n + 1u64)
+                }
+            }
             let c: u64 = cur + 16u64
             for _i in 0..rcount {
                 match trace_need(pend, c, stride, "record") { .Err(e) => return .Err(e), .Ok(()) => {} }
                 let seq: u64 = match trace_u64(data, c, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                if seq == 0u64 || (!is_auto && std.bytes.load_u32_le(data, c + 24u64) == 0u32) {
+                    return .Err(.BadSection { kind, offset: off })
+                }
                 trace_record_into(data, c, seq, tid, next_ring_idx, is_auto, mut out)
                 c += stride
             }
@@ -355,6 +386,11 @@ pub fn decode_trace_file(raw: Vec<u8>) -> Result<TraceFileData, TraceDecodeError
         off = pend
     }
     if off != data.len() { return .Err(.Truncated { what: "trailing bytes", offset: off, need: 0u64, have: data.len() - off }) }
+    if threads_off != 0u64 {
+        if !btr1_match_rings(out.threads.view_of(), mut manual_rings, false) || !btr1_match_rings(out.threads.view_of(), mut auto_rings, true) {
+            return .Err(.BadSection { kind: TRACE_SEC_THREADS, offset: threads_off })
+        }
+    }
     .Ok(move out)
 }
 
